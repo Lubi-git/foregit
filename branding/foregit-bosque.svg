@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Foregit, rama Git ascendente en verde bosque">
+  <rect width="256" height="256" rx="28" fill="#1C3028" />
+  <g fill="none" stroke="#39A66B" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M76 177 V107 H146 C171 107 181 97 181 73 V58" />
+    <path d="M159 80 L181 58 L203 80" />
+    <circle cx="76" cy="107" r="14" fill="#1C3028" />
+    <circle cx="76" cy="177" r="14" fill="#1C3028" />
+  </g>
+</svg>
