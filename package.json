@@ -1,0 +1,20 @@
+{
+  "name": "foregit",
+  "version": "0.1.0",
+  "description": "A Chymeral GUI for creating remote GitHub and GitLab repositories.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test",
+    "check": "node --check src/*.js && node --test"
+  },
+  "dependencies": {
+    "@chymeral/node-sdk": "^1.0.1"
+  }
+}
+
