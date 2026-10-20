@@ -1,18 +1,33 @@
 import { commandExists, formatCommand, runCaptured, runInteractive } from "./commands.js";
+import {
+  connectAndPushRepository,
+  describeLocalRepository,
+  inspectLocalRepository,
+  isGitAvailable,
+  prepareLocalProject,
+} from "./git.js";
 import { getLanguageOptions, translate } from "./i18n.js";
 import { getLicenseOptions, writeLicenseFile } from "./licenses.js";
 import {
   buildAuthStatusCommand,
-  buildCreateRepositoryCommand,
+  buildGitCredentialSetupCommand,
+  buildLogoutCommand,
   buildSshLoginCommand,
+  getProvider,
   getProviderOptions,
   getVisibilityOptions,
   validateRepositoryForm,
 } from "./repository.js";
+import {
+  checkProviderConnection,
+  createRemoteRepository,
+  getRemoteUrl,
+} from "./provider-service.js";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "./settings.js";
+import { getGitignoreOptions } from "./starter-files.js";
 import { getTheme, getThemeOptions } from "./themes.js";
 
-const TAB_IDS = Object.freeze(["repository", "license", "ssh", "settings"]);
+const TAB_IDS = Object.freeze(["repository", "publish", "accounts", "license", "settings"]);
 
 const MIN_APP_WIDTH = 760;
 const MIN_APP_HEIGHT = 640;
@@ -24,9 +39,25 @@ const RESIZE_SETTLE_DELAY_MS = 150;
 const BUTTON_RADIUS = 9;
 
 export class ForegitApp {
-  constructor(client, { settingsStore = { load: loadSettings, save: saveSettings } } = {}) {
+  constructor(client, {
+    settingsStore = { load: loadSettings, save: saveSettings },
+    operations = {},
+  } = {}) {
     this.client = client;
     this.settingsStore = settingsStore;
+    this.operations = {
+      commandExists,
+      runCaptured,
+      runInteractive,
+      isGitAvailable,
+      inspectLocalRepository,
+      describeLocalRepository,
+      prepareLocalProject,
+      connectAndPushRepository,
+      createRemoteRepository,
+      checkProviderConnection,
+      ...operations,
+    };
     this.preferences = { ...DEFAULT_SETTINGS };
     this.colors = getTheme(this.preferences.theme);
     this.backdropRoot = null;
@@ -47,6 +78,7 @@ export class ForegitApp {
     this.buttonHitBoxes = [];
     this.tabViews = new Map();
     this.statusView = null;
+    this.accountStateView = null;
     this.previewNode = null;
     this.previewMaximumLength = 92;
     this.scrollViews = {
@@ -75,11 +107,65 @@ export class ForegitApp {
       tone: "muted",
     };
     this.repository = {
+      mode: "remote",
       provider: "github",
       name: "",
       namespace: "",
       description: "",
       visibility: "private",
+      directory: "",
+      defaultBranch: "main",
+      transport: "ssh",
+      readme: "yes",
+      gitignoreTemplate: "general",
+      licenseId: "none",
+      licenseHolder: "",
+      licenseYear: String(new Date().getFullYear()),
+    };
+    this.publish = {
+      provider: "github",
+      name: "",
+      namespace: "",
+      description: "",
+      visibility: "private",
+      directory: "",
+      branch: "",
+      transport: "ssh",
+      remoteName: "origin",
+      replaceRemote: "no",
+      commitChanges: "no",
+      readme: "no",
+      gitignoreTemplate: "none",
+      licenseId: "none",
+      licenseHolder: "",
+      licenseYear: String(new Date().getFullYear()),
+    };
+    this.accounts = {
+      provider: "github",
+      github: {},
+      gitlab: {},
+      bitbucket: {
+        workspace: "",
+        username: "",
+        token: "",
+        authMode: "basic",
+      },
+      beanstalk: {
+        account: "",
+        username: "",
+        token: "",
+      },
+      gitea: {
+        serverUrl: "",
+        token: "",
+      },
+    };
+    this.accountStates = {
+      github: { kind: "unknown", detail: "" },
+      bitbucket: { kind: "unknown", detail: "" },
+      beanstalk: { kind: "unknown", detail: "" },
+      gitlab: { kind: "unknown", detail: "" },
+      gitea: { kind: "unknown", detail: "" },
     };
     this.license = {
       licenseId: "mit",
@@ -125,6 +211,7 @@ export class ForegitApp {
 
   async run() {
     await this.loadPreferences();
+    await this.renderInitialFallback();
     await this.client.subscribe(["raw_input"]);
 
     try {
@@ -183,6 +270,14 @@ export class ForegitApp {
         console.error(this.t("error.viewport", { error: errorMessage(error) }));
       });
     }, RESIZE_SETTLE_DELAY_MS);
+  }
+
+  async renderInitialFallback() {
+    if (this.hasRendered || this.viewport.width > 0 || this.viewport.height > 0) {
+      return;
+    }
+    this.viewport = { width: MIN_APP_WIDTH, height: MIN_APP_HEIGHT };
+    await this.queueRender();
   }
 
   enqueueSceneChange(change) {
@@ -401,6 +496,7 @@ export class ForegitApp {
     if (namedKey === "backspace") {
       item.set(item.get().slice(0, -1));
       await this.updateFieldVisual(item.id);
+      await this.refreshAccountState();
       await this.updateRepositoryPreview();
       return;
     }
@@ -413,6 +509,7 @@ export class ForegitApp {
     if (text.length > 0) {
       item.set(item.get() + text);
       await this.updateFieldVisual(item.id);
+      await this.refreshAccountState();
       await this.updateRepositoryPreview();
     }
   }
@@ -421,32 +518,15 @@ export class ForegitApp {
     const localize = (key, values) => this.t(key, values);
 
     if (this.activeTab === "repository") {
-      return [
-        selectItem("repository.provider", this.t("repository.provider"), this.repository, "provider", getProviderOptions()),
-        textItem("repository.name", this.t("repository.name"), this.repository, "name", this.t("repository.namePlaceholder")),
-        textItem(
-          "repository.namespace",
-          this.t("repository.namespace"),
-          this.repository,
-          "namespace",
-          this.t("repository.optionalPlaceholder"),
-        ),
-        selectItem(
-          "repository.visibility",
-          this.t("repository.visibility"),
-          this.repository,
-          "visibility",
-          getVisibilityOptions(localize),
-        ),
-        textItem(
-          "repository.description",
-          this.t("repository.description"),
-          this.repository,
-          "description",
-          this.t("repository.optionalPlaceholder"),
-        ),
-        actionItem("repository.create", this.t("repository.create"), () => this.createRepository()),
-      ];
+      return this.getCreateItems();
+    }
+
+    if (this.activeTab === "publish") {
+      return this.getPublishItems();
+    }
+
+    if (this.activeTab === "accounts") {
+      return this.getAccountItems();
     }
 
     if (this.activeTab === "license") {
@@ -457,15 +537,6 @@ export class ForegitApp {
         textItem("license.directory", this.t("license.directory"), this.license, "directory", process.cwd()),
         textItem("license.filename", this.t("license.filename"), this.license, "filename", "LICENSE"),
         actionItem("license.generate", this.t("license.generate"), () => this.generateLicense()),
-      ];
-    }
-
-    if (this.activeTab === "ssh") {
-      return [
-        actionItem("ssh.github.login", this.t("ssh.githubLogin"), () => this.startSshLogin("github")),
-        actionItem("ssh.github.status", this.t("ssh.githubStatus"), () => this.checkAuthStatus("github")),
-        actionItem("ssh.gitlab.login", this.t("ssh.gitlabLogin"), () => this.startSshLogin("gitlab")),
-        actionItem("ssh.gitlab.status", this.t("ssh.gitlabStatus"), () => this.checkAuthStatus("gitlab")),
       ];
     }
 
@@ -487,6 +558,351 @@ export class ForegitApp {
         () => this.savePreferences(),
       ),
     ];
+  }
+
+  getCreateItems() {
+    const form = this.repository;
+    const items = [
+      selectItem(
+        "repository.provider",
+        this.t("repository.provider"),
+        form,
+        "provider",
+        getProviderOptions(),
+        () => this.handleWorkflowStructureChange(form),
+      ),
+      selectItem(
+        "repository.mode",
+        this.t("repository.creationMode"),
+        form,
+        "mode",
+        [
+          { id: "remote", label: this.t("repository.remoteOnly") },
+          { id: "local", label: this.t("repository.localProject") },
+        ],
+        () => this.handleWorkflowStructureChange(form),
+      ),
+    ];
+
+    if (form.mode === "local") {
+      items.push(textItem(
+        "repository.directory",
+        this.t("repository.directory"),
+        form,
+        "directory",
+        this.t("repository.directoryPlaceholder"),
+      ));
+    }
+
+    items.push(...this.getRemoteFormItems(form, "repository", { includeBranch: form.mode === "local" }));
+
+    if (form.mode === "local") {
+      items.push(...this.getStarterItems(form, "repository"));
+    }
+
+    items.push(actionItem(
+      "repository.create",
+      this.t(form.mode === "remote" ? "repository.createRemote" : "repository.createAndPublish"),
+      () => this.createRepository(),
+    ));
+    return items;
+  }
+
+  getPublishItems() {
+    const form = this.publish;
+    const items = [
+      selectItem(
+        "publish.provider",
+        this.t("repository.provider"),
+        form,
+        "provider",
+        getProviderOptions(),
+        () => this.handleWorkflowStructureChange(form),
+      ),
+      textItem(
+        "publish.directory",
+        this.t("publish.directory"),
+        form,
+        "directory",
+        this.t("repository.directoryPlaceholder"),
+      ),
+      ...this.getRemoteFormItems(form, "publish", { includeBranch: false }),
+      textItem(
+        "publish.branch",
+        this.t("publish.branch"),
+        form,
+        "branch",
+        this.t("repository.currentBranchPlaceholder"),
+      ),
+      selectItem("publish.transport", this.t("repository.transport"), form, "transport", this.getTransportOptions()),
+      textItem("publish.remoteName", this.t("publish.remoteName"), form, "remoteName", "origin"),
+      selectItem("publish.replaceRemote", this.t("publish.replaceRemote"), form, "replaceRemote", this.getYesNoOptions()),
+      selectItem("publish.commitChanges", this.t("publish.commitChanges"), form, "commitChanges", this.getYesNoOptions()),
+      ...this.getStarterItems(form, "publish"),
+      actionItem("publish.inspect", this.t("publish.inspect"), () => this.inspectPublishProject()),
+      actionItem("publish.action", this.t("publish.action"), () => this.publishProject()),
+    ];
+    return items;
+  }
+
+  getRemoteFormItems(form, prefix, { includeBranch }) {
+    const localize = (key, values) => this.t(key, values);
+    const items = [
+      textItem(`${prefix}.name`, this.t("repository.name"), form, "name", this.t("repository.namePlaceholder")),
+    ];
+
+    if (form.provider !== "beanstalk") {
+      items.push(textItem(
+        `${prefix}.namespace`,
+        this.t("repository.namespace"),
+        form,
+        "namespace",
+        this.t("repository.optionalPlaceholder"),
+      ));
+    }
+
+    items.push(
+      selectItem(
+        `${prefix}.visibility`,
+        this.t("repository.visibility"),
+        form,
+        "visibility",
+        getVisibilityOptions(form.provider, localize),
+      ),
+      textItem(
+        `${prefix}.description`,
+        this.t("repository.description"),
+        form,
+        "description",
+        this.t("repository.optionalPlaceholder"),
+      ),
+    );
+
+    if (includeBranch) {
+      items.push(textItem(
+        `${prefix}.defaultBranch`,
+        this.t("repository.defaultBranch"),
+        form,
+        "defaultBranch",
+        "main",
+      ));
+      items.push(selectItem(
+        `${prefix}.transport`,
+        this.t("repository.transport"),
+        form,
+        "transport",
+        this.getTransportOptions(),
+      ));
+    }
+    return items;
+  }
+
+  getStarterItems(form, prefix) {
+    const options = [{ id: "none", label: this.t("license.none") }, ...getLicenseOptions()];
+    const items = [
+      selectItem(`${prefix}.readme`, this.t("repository.readme"), form, "readme", this.getYesNoOptions()),
+      selectItem(
+        `${prefix}.gitignoreTemplate`,
+        this.t("repository.gitignore"),
+        form,
+        "gitignoreTemplate",
+        getGitignoreOptions((key) => this.t(key)),
+      ),
+      selectItem(
+        `${prefix}.licenseId`,
+        this.t("repository.starterLicense"),
+        form,
+        "licenseId",
+        options,
+        () => this.handleWorkflowStructureChange(form),
+      ),
+    ];
+    if (form.licenseId !== "none") {
+      items.push(
+        textItem(
+          `${prefix}.licenseHolder`,
+          this.t("repository.licenseHolder"),
+          form,
+          "licenseHolder",
+          this.t("license.holderPlaceholder"),
+        ),
+        textItem(`${prefix}.licenseYear`, this.t("repository.licenseYear"), form, "licenseYear", "2026"),
+      );
+    }
+    return items;
+  }
+
+  getAccountItems() {
+    const provider = this.accounts.provider;
+    const account = this.getActiveAccount();
+    const items = [
+      selectItem(
+        "accounts.provider",
+        this.t("account.provider"),
+        this.accounts,
+        "provider",
+        getProviderOptions(),
+        () => this.handleAccountProviderChange(),
+      ),
+    ];
+
+    if (provider === "github" || provider === "gitlab") {
+      items.push(
+        actionItem(`accounts.${provider}.login`, this.t(`ssh.${provider}Login`), () => this.startSshLogin(provider)),
+        actionItem(`accounts.${provider}.status`, this.t(`ssh.${provider}Status`), () => this.checkAuthStatus(provider)),
+        actionItem(`accounts.${provider}.logout`, this.t("account.signOut"), () => this.logoutSystemAccount(provider)),
+      );
+      return items;
+    }
+
+    if (provider === "bitbucket") {
+      items.push(
+        textItem("accounts.bitbucket.workspace", this.t("account.workspace"), account, "workspace", this.t("repository.optionalPlaceholder")),
+        textItem("accounts.bitbucket.username", this.t("account.username"), account, "username", this.t("repository.optionalPlaceholder")),
+        textItem("accounts.bitbucket.token", this.t("account.token"), account, "token", "", { sensitive: true }),
+        selectItem(
+          "accounts.bitbucket.authMode",
+          this.t("account.authMode"),
+          account,
+          "authMode",
+          [
+            { id: "basic", label: this.t("account.basic") },
+            { id: "bearer", label: this.t("account.bearer") },
+          ],
+          () => this.handleAccountStructureChange(),
+        ),
+      );
+    } else if (provider === "beanstalk") {
+      items.push(
+        textItem("accounts.beanstalk.account", this.t("account.beanstalkAccount"), account, "account", "team"),
+        textItem("accounts.beanstalk.username", this.t("account.username"), account, "username", this.t("repository.optionalPlaceholder")),
+        textItem("accounts.beanstalk.token", this.t("account.token"), account, "token", "", { sensitive: true }),
+      );
+    } else if (provider === "gitea") {
+      items.push(
+        textItem("accounts.gitea.serverUrl", this.t("account.giteaServer"), account, "serverUrl", "https://git.example.com"),
+        textItem("accounts.gitea.token", this.t("account.token"), account, "token", "", { sensitive: true }),
+      );
+    }
+
+    items.push(
+      actionItem("accounts.verify", this.t("account.verify"), () => this.verifyAccountConnection()),
+      actionItem("accounts.clearToken", this.t("account.clearToken"), () => this.clearSessionToken()),
+    );
+    return items;
+  }
+
+  getYesNoOptions() {
+    return [
+      { id: "yes", label: this.t("choice.yes") },
+      { id: "no", label: this.t("choice.no") },
+    ];
+  }
+
+  getTransportOptions() {
+    return [
+      { id: "ssh", label: this.t("transport.ssh") },
+      { id: "https", label: this.t("transport.https") },
+    ];
+  }
+
+  getActiveAccount(provider = this.accounts.provider) {
+    return this.accounts[provider] ?? {};
+  }
+
+  getAccountStatePresentation(provider = this.accounts.provider) {
+    const state = this.accountStates[provider] ?? { kind: "unknown", detail: "" };
+    const isCliAccount = getProvider(provider)?.connection === "cli";
+    let message;
+    let tone = "muted";
+
+    if (state.kind === "connected") {
+      const detail = compactText(state.detail);
+      message = detail.length > 0
+        ? this.t("account.stateConnected", { detail })
+        : this.t("account.stateSignedIn");
+      tone = "success";
+    } else if (state.kind === "disconnected") {
+      message = this.t("account.stateDisconnected");
+      tone = "warning";
+    } else if (state.kind === "error") {
+      message = this.t("account.stateVerificationFailed");
+      tone = "error";
+    } else if (isCliAccount) {
+      message = this.t("account.stateUnchecked");
+    } else if (String(this.getActiveAccount(provider).token || "").trim().length > 0) {
+      message = this.t("account.stateSessionReady");
+      tone = "success";
+    } else {
+      message = this.t("account.stateSessionMissing");
+    }
+
+    return {
+      message: this.t("account.stateLabel", { state: message }),
+      tone,
+    };
+  }
+
+  setAccountState(provider, kind, detail = "") {
+    this.accountStates[provider] = { kind, detail };
+  }
+
+  async refreshAccountState() {
+    if (this.accountStateView === null || this.activeTab !== "accounts") {
+      return;
+    }
+    const presentation = this.getAccountStatePresentation();
+    await this.updateNode(this.accountStateView.node, {
+      text: truncate(presentation.message, this.accountStateView.maximumLength),
+      textStyle: accountStateTextStyle(presentation.tone, this.colors),
+    });
+  }
+
+  async handleWorkflowStructureChange(form) {
+    this.normalizeWorkflowVisibility(form);
+    await this.closeSelectMenu();
+    if (this.layout !== null && this.root !== null) {
+      await this.refreshContentLayout();
+    }
+    return true;
+  }
+
+  async handleAccountProviderChange() {
+    await this.closeSelectMenu();
+    if (this.layout !== null && this.root !== null) {
+      await this.refreshContentLayout();
+    }
+    return true;
+  }
+
+  async handleAccountStructureChange() {
+    await this.closeSelectMenu();
+    if (this.layout !== null && this.root !== null) {
+      await this.refreshContentLayout();
+    }
+    return true;
+  }
+
+  normalizeWorkflowVisibility(form) {
+    const allowed = getVisibilityOptions(form.provider).map((option) => option.id);
+    if (!allowed.includes(form.visibility)) {
+      form.visibility = allowed[0] ?? "private";
+    }
+  }
+
+  needsLayoutRefresh() {
+    if (this.layout === null) {
+      return false;
+    }
+    return this.getRequiredAppHeight() > this.layout.appHeight;
+  }
+
+  async refreshContentLayout() {
+    if (this.needsLayoutRefresh()) {
+      await this.queueRender();
+      return;
+    }
+    await this.rebuildContent();
   }
 
   getFocusedItem() {
@@ -524,6 +940,10 @@ export class ForegitApp {
     this.activeTab = tabId;
     this.focusId = this.getFocusItems()[0].id;
     await this.closeSelectMenu();
+    if (this.needsLayoutRefresh()) {
+      await this.queueRender();
+      return;
+    }
     await this.updateTabVisual(previousTabId);
     await this.updateTabVisual(tabId);
     await this.rebuildContent();
@@ -616,7 +1036,7 @@ export class ForegitApp {
         this.colors.panel,
         false,
       );
-      await this.text(layout.contentX, layout.titleY, "foregit", {
+      await this.text(layout.contentX, layout.titleY, "Foregit", {
         size: 30,
         weight: "bold",
         color: this.colors.accent,
@@ -701,7 +1121,7 @@ export class ForegitApp {
     const contentViewportWidth = Math.max(1, viewportWidth - (showVertical ? SCROLLBAR_SIZE : 0));
     const contentViewportHeight = Math.max(1, viewportHeight - (showHorizontal ? SCROLLBAR_SIZE : 0));
     const appWidth = Math.max(MIN_APP_WIDTH, contentViewportWidth);
-    const appHeight = Math.max(MIN_APP_HEIGHT, contentViewportHeight);
+    const appHeight = Math.max(this.getRequiredAppHeight(), contentViewportHeight);
     return {
       viewportWidth,
       viewportHeight,
@@ -714,6 +1134,20 @@ export class ForegitApp {
       maxX: Math.max(0, appWidth - contentViewportWidth),
       maxY: Math.max(0, appHeight - contentViewportHeight),
     };
+  }
+
+  getRequiredAppHeight() {
+    if (this.activeTab === "repository" || this.activeTab === "publish" || this.activeTab === "accounts") {
+      const items = this.getFocusItems();
+      const fieldCount = items.filter((item) => item.kind !== "action").length;
+      const actionCount = items.length - fieldCount;
+      const actionRows = Math.max(1, Math.ceil(actionCount / 2));
+      if (this.activeTab === "accounts") {
+        return Math.max(MIN_APP_HEIGHT, 410 + fieldCount * 57 + actionRows * 58);
+      }
+      return Math.max(MIN_APP_HEIGHT, 400 + fieldCount * 57 + actionRows * 56);
+    }
+    return MIN_APP_HEIGHT;
   }
 
   getLayout(metrics = this.getScrollMetrics()) {
@@ -813,10 +1247,12 @@ export class ForegitApp {
   async drawActiveContent(x, y, width) {
     if (this.activeTab === "repository") {
       await this.drawRepository(x, y, width);
+    } else if (this.activeTab === "publish") {
+      await this.drawPublish(x, y, width);
+    } else if (this.activeTab === "accounts") {
+      await this.drawAccounts(x, y, width);
     } else if (this.activeTab === "license") {
       await this.drawLicense(x, y, width);
-    } else if (this.activeTab === "ssh") {
-      await this.drawSsh(x, y, width);
     } else {
       await this.drawSettings(x, y, width);
     }
@@ -854,38 +1290,68 @@ export class ForegitApp {
     this.buttonHitBoxes = [];
     this.pressedButtonId = null;
     this.previewNode = null;
+    this.accountStateView = null;
   }
 
   async drawRepository(x, y, width) {
-    await this.text(x, y, this.t("repository.intro"), {
+    await this.drawWorkflowForm(x, y, width, {
+      intro: this.t("repository.intro"),
+      preview: this.workflowPreview("repository"),
+    });
+  }
+
+  async drawPublish(x, y, width) {
+    await this.drawWorkflowForm(x, y, width, {
+      intro: this.t("publish.intro"),
+      preview: this.workflowPreview("publish"),
+    });
+  }
+
+  async drawWorkflowForm(x, y, width, { intro, preview }) {
+    await this.text(x, y, intro, {
       size: 16,
       color: this.colors.muted,
     });
 
-    const fields = this.getFocusItems().filter((item) => item.kind !== "action");
+    const items = this.getFocusItems();
+    const fields = items.filter((item) => item.kind !== "action");
     for (const [index, field] of fields.entries()) {
       await this.drawField(field, x, y + 36 + index * 57, width);
     }
 
-    const action = this.getFocusItems().find((item) => item.id === "repository.create");
+    const actions = items.filter((item) => item.kind === "action");
     const actionY = y + 36 + fields.length * 57 + 2;
-    const actionWidth = clamp(Math.round(width * 0.34), 240, 320);
-    const previewX = x + actionWidth + 24;
-    const previewMaximumLength = Math.max(24, Math.floor((width - actionWidth - 24) / 8));
-    await this.drawButton(action, x, actionY, actionWidth, 42);
+    const gap = 16;
+    const actionWidth = actions.length > 1
+      ? (width - gap) / 2
+      : clamp(Math.round(width * 0.36), 250, 340);
+    for (const [index, action] of actions.entries()) {
+      const actionX = actions.length > 1 ? x + index * (actionWidth + gap) : x;
+      await this.drawButton(action, actionX, actionY, actionWidth, 42);
+    }
+
+    const previewX = actions.length > 1 ? x : x + actionWidth + 24;
+    const previewY = actions.length > 1 ? actionY + 56 : actionY + 13;
+    const previewWidth = actions.length > 1 ? width : width - actionWidth - 24;
+    this.previewMaximumLength = Math.max(24, Math.floor(previewWidth / 8));
     this.previewNode = await this.text(
       previewX,
-      actionY + 13,
-      truncate(
-        safeCommandPreview(
-          () => buildCreateRepositoryCommand(this.repository, (key, values) => this.t(key, values)),
-          (key, values) => this.t(key, values),
-        ),
-        previewMaximumLength,
-      ),
+      previewY,
+      truncate(preview, this.previewMaximumLength),
       { size: 13, color: this.colors.muted },
     );
-    this.previewMaximumLength = previewMaximumLength;
+  }
+
+  workflowPreview(tab) {
+    if (tab === "repository") {
+      if (this.repository.mode === "remote") {
+        return this.t("preview.remoteCreate", { provider: providerLabel(this.repository.provider) });
+      }
+      return this.t("preview.localCreate", {
+        transport: this.t(`transport.${this.repository.transport}`),
+      });
+    }
+    return this.t("preview.publish", { transport: this.t(`transport.${this.publish.transport}`) });
   }
 
   async drawLicense(x, y, width) {
@@ -909,33 +1375,49 @@ export class ForegitApp {
     });
   }
 
-  async drawSsh(x, y, width) {
-    await this.text(x, y, this.t("ssh.intro"), {
+  async drawAccounts(x, y, width) {
+    await this.text(x, y, this.t("account.intro"), {
       size: 15,
       color: this.colors.muted,
     });
-    await this.text(x, y + 28, this.t("ssh.privacy"), {
+    await this.text(x, y + 28, this.t("account.privacy"), {
       size: 15,
       color: this.colors.warning,
     });
 
+    const presentation = this.getAccountStatePresentation();
+    const maximumLength = Math.max(28, Math.floor(width / 8));
+    const state = await this.text(x, y + 52, truncate(presentation.message, maximumLength), {
+      ...accountStateTextStyle(presentation.tone, this.colors),
+    });
+    this.accountStateView = { node: state, maximumLength };
+
     const items = this.getFocusItems();
+    const fields = items.filter((item) => item.kind !== "action");
+    for (const [index, field] of fields.entries()) {
+      await this.drawField(field, x, y + 82 + index * 57, width);
+    }
+
+    const actions = items.filter((item) => item.kind === "action");
+    const actionY = y + 82 + fields.length * 57 + 4;
     const gap = 16;
-    const primaryWidth = Math.round((width - gap) * 0.58);
-    const secondaryWidth = width - gap - primaryWidth;
-    const secondaryX = x + primaryWidth + gap;
-    await this.drawButton(items[0], x, y + 82, primaryWidth, 46);
-    await this.drawButton(items[1], secondaryX, y + 82, secondaryWidth, 46);
-    await this.drawButton(items[2], x, y + 150, primaryWidth, 46);
-    await this.drawButton(items[3], secondaryX, y + 150, secondaryWidth, 46);
-    await this.text(x, y + 236, "GitHub: gh auth login --web --git-protocol ssh", {
-      size: 14,
-      color: this.colors.muted,
-    });
-    await this.text(x, y + 262, "GitLab: glab auth login --web --git-protocol ssh", {
-      size: 14,
-      color: this.colors.muted,
-    });
+    const actionColumns = actions.length > 1 ? 2 : 1;
+    const actionWidth = actionColumns === 2 ? (width - gap) / 2 : clamp(Math.round(width * 0.36), 250, 340);
+    for (const [index, action] of actions.entries()) {
+      const actionX = actionColumns === 2 ? x + (index % actionColumns) * (actionWidth + gap) : x;
+      const row = Math.floor(index / actionColumns);
+      await this.drawButton(action, actionX, actionY + row * 58, actionWidth, 46);
+    }
+
+    if (this.accounts.provider === "github" || this.accounts.provider === "gitlab") {
+      const login = buildSshLoginCommand(this.accounts.provider, (key, values) => this.t(key, values));
+      const actionRows = Math.ceil(actions.length / actionColumns);
+      const commandMaximumLength = Math.max(28, Math.floor(width / 8));
+      await this.text(x, actionY + actionRows * 58 + 10, truncate(formatCommand(login.command, login.args), commandMaximumLength), {
+        size: 14,
+        color: this.colors.muted,
+      });
+    }
   }
 
   async drawSettings(x, y, width) {
@@ -951,7 +1433,8 @@ export class ForegitApp {
   }
 
   async drawField(item, x, y, width) {
-    const displayValue = item.kind === "select" ? item.getLabel() : item.get();
+    const rawDisplayValue = item.kind === "select" ? item.getLabel() : item.get();
+    const displayValue = item.sensitive ? maskFieldValue(rawDisplayValue) : rawDisplayValue;
     const value = displayValue.length === 0 ? item.placeholder : displayValue;
     const fieldY = y + 20;
     const fieldHeight = 34;
@@ -1007,7 +1490,8 @@ export class ForegitApp {
       return;
     }
 
-    const displayValue = view.item.kind === "select" ? view.item.getLabel() : view.item.get();
+    const rawDisplayValue = view.item.kind === "select" ? view.item.getLabel() : view.item.get();
+    const displayValue = view.item.sensitive ? maskFieldValue(rawDisplayValue) : rawDisplayValue;
     const value = displayValue.length === 0 ? view.item.placeholder : displayValue;
     await this.updateNode(view.background, {
       visual: {
@@ -1526,35 +2010,211 @@ export class ForegitApp {
   }
 
   async updateRepositoryPreview() {
-    if (this.activeTab !== "repository" || this.previewNode === null) {
+    if ((this.activeTab !== "repository" && this.activeTab !== "publish") || this.previewNode === null) {
       return;
     }
 
+    const tab = this.activeTab;
     await this.updateNode(this.previewNode, {
-      text: truncate(
-        safeCommandPreview(
-          () => buildCreateRepositoryCommand(this.repository, (key, values) => this.t(key, values)),
-          (key, values) => this.t(key, values),
-        ),
-        this.previewMaximumLength,
-      ),
+      text: truncate(this.workflowPreview(tab), this.previewMaximumLength),
       textStyle: { size: 13, color: this.colors.muted },
     });
   }
 
   async createRepository() {
-    const localize = (key, values) => this.t(key, values);
-    const errors = validateRepositoryForm(this.repository, localize);
-    if (errors.length > 0) {
-      this.setStatus(errors.join(" "), "error");
-      await this.refreshStatus();
+    const form = this.repository;
+    if (!(await this.validateWorkflowForm(form, form.mode === "local"))) {
       return;
     }
 
-    await this.runCapturedOperation(
-      buildCreateRepositoryCommand(this.repository, localize),
-      this.t("status.repositoryCreated"),
-    );
+    try {
+      if (form.mode === "remote") {
+        await this.setWorkingStatus(this.t("status.creatingRemote", { provider: providerLabel(form.provider) }));
+        const remote = await this.operations.createRemoteRepository(form, this.getActiveAccount(form.provider), {
+          translate: (key, values) => this.t(key, values),
+        });
+        this.setStatus(this.t("status.repositoryCreated", { target: remoteTarget(remote) }), "success");
+        await this.refreshStatus();
+        return;
+      }
+
+      await this.setWorkingStatus(this.t("status.preparingProject"));
+      const prepared = await this.operations.prepareLocalProject(
+        this.localPreparationOptions(form, form.defaultBranch),
+        { translate: (key, values) => this.t(key, values) },
+      );
+      await this.setWorkingStatus(this.t("status.creatingRemote", { provider: providerLabel(form.provider) }));
+      const remote = await this.operations.createRemoteRepository(
+        { ...form, defaultBranch: prepared.repository.branch || form.defaultBranch },
+        this.getActiveAccount(form.provider),
+        { translate: (key, values) => this.t(key, values) },
+      );
+      await this.setWorkingStatus(this.t("status.publishingProject"));
+      const pushed = await this.operations.connectAndPushRepository(
+        {
+          directory: prepared.directory,
+          remoteName: "origin",
+          remoteUrl: getRemoteUrl(remote, form.transport),
+          branch: prepared.repository.branch || form.defaultBranch,
+          replaceRemote: false,
+        },
+        { translate: (key, values) => this.t(key, values) },
+      );
+      this.setStatus(this.t("status.repositoryPublished", {
+        directory: pushed.directory,
+        target: remoteTarget(remote),
+        branch: pushed.branch,
+      }), "success");
+    } catch (error) {
+      this.setStatus(errorMessage(error), "error");
+    }
+    await this.refreshStatus();
+  }
+
+  async publishProject() {
+    const form = this.publish;
+    if (!(await this.validateWorkflowForm(form, true))) {
+      return;
+    }
+
+    try {
+      await this.setWorkingStatus(this.t("status.preparingProject"));
+      const prepared = await this.operations.prepareLocalProject(
+        this.localPreparationOptions(form, form.branch),
+        { translate: (key, values) => this.t(key, values) },
+      );
+      const branch = prepared.repository.branch || form.branch || "main";
+      await this.setWorkingStatus(this.t("status.creatingRemote", { provider: providerLabel(form.provider) }));
+      const remote = await this.operations.createRemoteRepository(
+        { ...form, defaultBranch: branch },
+        this.getActiveAccount(form.provider),
+        { translate: (key, values) => this.t(key, values) },
+      );
+      await this.setWorkingStatus(this.t("status.publishingProject"));
+      const pushed = await this.operations.connectAndPushRepository(
+        {
+          directory: prepared.directory,
+          remoteName: form.remoteName,
+          remoteUrl: getRemoteUrl(remote, form.transport),
+          branch,
+          replaceRemote: form.replaceRemote === "yes",
+        },
+        { translate: (key, values) => this.t(key, values) },
+      );
+      this.setStatus(this.t("status.repositoryPublished", {
+        directory: pushed.directory,
+        target: remoteTarget(remote),
+        branch: pushed.branch,
+      }), "success");
+    } catch (error) {
+      this.setStatus(errorMessage(error), "error");
+    }
+    await this.refreshStatus();
+  }
+
+  async inspectPublishProject() {
+    const directory = String(this.publish.directory || "").trim();
+    if (directory.length === 0) {
+      this.setStatus(this.t("error.directoryRequired"), "error");
+      await this.refreshStatus();
+      return;
+    }
+    if (!(await this.requireGit())) {
+      return;
+    }
+    try {
+      const repository = await this.operations.inspectLocalRepository(directory);
+      const summary = this.operations.describeLocalRepository(
+        repository,
+        (key, values) => this.t(key, values),
+      );
+      this.setStatus(this.t("status.projectInspected", { summary }), "muted");
+    } catch (error) {
+      this.setStatus(errorMessage(error), "error");
+    }
+    await this.refreshStatus();
+  }
+
+  async verifyAccountConnection() {
+    const provider = this.accounts.provider;
+    try {
+      await this.setWorkingStatus(this.t("status.running", { command: providerLabel(provider) }));
+      const result = await this.operations.checkProviderConnection(
+        provider,
+        this.getActiveAccount(provider),
+        { translate: (key, values) => this.t(key, values) },
+      );
+      this.setAccountState(provider, "connected", result.message);
+      this.setStatus(this.t("status.connectionVerifiedAs", {
+        provider: providerLabel(provider),
+        account: result.message,
+      }), "success");
+    } catch (error) {
+      this.setAccountState(provider, "error");
+      this.setStatus(errorMessage(error), "error");
+    }
+    await this.refreshAccountState();
+    await this.refreshStatus();
+  }
+
+  async clearSessionToken() {
+    const provider = this.accounts.provider;
+    const account = this.getActiveAccount(provider);
+    if (!("token" in account)) {
+      return;
+    }
+
+    account.token = "";
+    this.setAccountState(provider, "unknown");
+    this.setStatus(this.t("status.sessionTokenCleared", { provider: providerLabel(provider) }), "muted");
+    await this.updateFieldVisual(`accounts.${provider}.token`);
+    await this.refreshAccountState();
+    await this.refreshStatus();
+  }
+
+  async validateWorkflowForm(form, needsLocalProject) {
+    const errors = validateRepositoryForm(form, (key, values) => this.t(key, values));
+    if (needsLocalProject && String(form.directory || "").trim().length === 0) {
+      errors.push(this.t("error.directoryRequired"));
+    }
+    if (errors.length > 0) {
+      this.setStatus(errors.join(" "), "error");
+      await this.refreshStatus();
+      return false;
+    }
+    if (needsLocalProject && !(await this.requireGit())) {
+      return false;
+    }
+    return true;
+  }
+
+  async requireGit() {
+    if (await this.operations.isGitAvailable()) {
+      return true;
+    }
+    this.setStatus(this.t("status.gitUnavailable"), "error");
+    await this.refreshStatus();
+    return false;
+  }
+
+  localPreparationOptions(form, branch) {
+    return {
+      directory: form.directory,
+      projectName: form.name,
+      initializeIfNeeded: true,
+      readme: form.readme === "yes",
+      gitignoreTemplate: form.gitignoreTemplate,
+      licenseId: form.licenseId,
+      licenseYear: form.licenseYear,
+      licenseHolder: form.licenseHolder,
+      commitChanges: form.commitChanges === "yes",
+      branch,
+    };
+  }
+
+  async setWorkingStatus(message) {
+    this.setStatus(message, "warning");
+    await this.refreshStatus();
   }
 
   async generateLicense() {
@@ -1569,7 +2229,8 @@ export class ForegitApp {
 
   async startSshLogin(provider) {
     const operation = buildSshLoginCommand(provider, (key, values) => this.t(key, values));
-    if (!(await commandExists(operation.command))) {
+    const setupOperation = buildGitCredentialSetupCommand(provider, (key, values) => this.t(key, values));
+    if (!(await this.operations.commandExists(operation.command))) {
       this.setStatus(this.t("status.commandUnavailable", { command: operation.command }), "error");
       await this.refreshStatus();
       return;
@@ -1580,30 +2241,117 @@ export class ForegitApp {
     console.log(`foregit: complete authentication with ${formatCommand(operation.command, operation.args)}`);
 
     let result;
+    let interactionError = null;
     try {
-      result = await runInteractive(operation.command, operation.args);
+      result = await this.operations.runInteractive(operation.command, operation.args);
+    } catch (error) {
+      interactionError = error;
     } finally {
       this.sceneSuspended = false;
     }
 
+    if (interactionError !== null) {
+      this.setAccountState(provider, "error");
+      this.setStatus(errorMessage(interactionError), "error");
+      await this.queueRender();
+      return;
+    }
+
     if (result.code === 0) {
-      this.setStatus(this.t("status.sshCompleted", { provider }), "success");
+      this.setAccountState(provider, "connected");
+      if (setupOperation !== null) {
+        const setup = await this.operations.runCaptured(setupOperation.command, setupOperation.args);
+        if (setup.code !== 0) {
+          this.setStatus(
+            this.t("status.systemLoginHelperFailed", {
+              provider: providerLabel(provider),
+              error: commandFailureMessage(setup, (key, values) => this.t(key, values)),
+            }),
+            "warning",
+          );
+          await this.queueRender();
+          return;
+        }
+      }
+      this.setStatus(this.t("status.systemLoginCompleted", { provider: providerLabel(provider) }), "success");
     } else {
+      this.setAccountState(provider, "error");
+      this.setStatus(commandFailureMessage(result, (key, values) => this.t(key, values)), "error");
+    }
+    await this.queueRender();
+  }
+
+  async logoutSystemAccount(provider) {
+    const operation = buildLogoutCommand(provider, (key, values) => this.t(key, values));
+    if (!(await this.operations.commandExists(operation.command))) {
+      this.setStatus(this.t("status.commandUnavailable", { command: operation.command }), "error");
+      await this.refreshStatus();
+      return;
+    }
+
+    this.sceneSuspended = true;
+    await this.clearScene();
+    console.log(`foregit: complete sign-out with ${formatCommand(operation.command, operation.args)}`);
+
+    let result;
+    let interactionError = null;
+    try {
+      result = await this.operations.runInteractive(operation.command, operation.args);
+    } catch (error) {
+      interactionError = error;
+    } finally {
+      this.sceneSuspended = false;
+    }
+
+    if (interactionError !== null) {
+      this.setAccountState(provider, "error");
+      this.setStatus(errorMessage(interactionError), "error");
+      await this.queueRender();
+      return;
+    }
+
+    if (result.code === 0) {
+      this.setAccountState(provider, "disconnected");
+      this.setStatus(this.t("status.systemLogoutCompleted", { provider: providerLabel(provider) }), "success");
+    } else {
+      this.setAccountState(provider, "error");
       this.setStatus(commandFailureMessage(result, (key, values) => this.t(key, values)), "error");
     }
     await this.queueRender();
   }
 
   async checkAuthStatus(provider) {
-    await this.runCapturedOperation(
-      buildAuthStatusCommand(provider),
-      this.t("status.authenticated", { provider }),
-      this.t("status.notAuthenticated", { provider }),
-    );
+    const operation = buildAuthStatusCommand(provider, (key, values) => this.t(key, values));
+    if (!(await this.operations.commandExists(operation.command))) {
+      this.setStatus(this.t("status.commandUnavailable", { command: operation.command }), "error");
+      await this.refreshStatus();
+      return;
+    }
+
+    await this.setWorkingStatus(this.t("status.running", { command: formatCommand(operation.command, operation.args) }));
+    const result = await this.operations.runCaptured(operation.command, operation.args);
+    if (result.code === 0) {
+      const output = commandOutput(result);
+      this.setAccountState(provider, "connected", output);
+      this.setStatus(
+        output.length === 0
+          ? this.t("status.authenticated", { provider: providerLabel(provider) })
+          : `${this.t("status.authenticated", { provider: providerLabel(provider) })}\n${output}`,
+        "success",
+      );
+    } else {
+      this.setAccountState(provider, "disconnected");
+      this.setStatus(
+        `${this.t("status.notAuthenticated", { provider: providerLabel(provider) })}\n${commandFailureMessage(result, (key, values) => this.t(key, values))}`,
+        "error",
+      );
+    }
+    await this.refreshAccountState();
+    await this.refreshStatus();
   }
 
   async runCapturedOperation(operation, successMessage, failureMessage = null) {
-    if (!(await commandExists(operation.command))) {
+    if (!(await this.operations.commandExists(operation.command))) {
       this.setStatus(this.t("status.commandUnavailable", { command: operation.command }), "error");
       await this.refreshStatus();
       return;
@@ -1611,7 +2359,7 @@ export class ForegitApp {
 
     this.setStatus(this.t("status.running", { command: formatCommand(operation.command, operation.args) }), "warning");
     await this.refreshStatus();
-    const result = await runCaptured(operation.command, operation.args);
+    const result = await this.operations.runCaptured(operation.command, operation.args);
 
     if (result.code === 0) {
       const output = commandOutput(result);
@@ -1657,6 +2405,7 @@ export class ForegitApp {
     this.buttonHitBoxes = [];
     this.tabViews.clear();
     this.statusView = null;
+    this.accountStateView = null;
     this.previewNode = null;
     this.previewMaximumLength = 92;
     this.pressedButtonId = null;
@@ -1813,12 +2562,13 @@ export class ForegitApp {
   }
 }
 
-function textItem(id, label, target, key, placeholder) {
+function textItem(id, label, target, key, placeholder, { sensitive = false } = {}) {
   return {
     id,
     label,
     kind: "text",
     placeholder,
+    sensitive,
     get: () => target[key],
     set: (value) => {
       target[key] = value;
@@ -1865,6 +2615,18 @@ function fieldValueStyle(placeholder, colors) {
   };
 }
 
+function maskFieldValue(value) {
+  return "•".repeat(Math.min(String(value).length, 18));
+}
+
+function providerLabel(provider) {
+  return getProvider(provider)?.label ?? String(provider);
+}
+
+function remoteTarget(remote) {
+  return remote.webUrl || remote.sshUrl || remote.httpsUrl || `${remote.owner}/${remote.name}`;
+}
+
 function statusTextStyle(tone, colors) {
   return {
     size: 14,
@@ -1872,13 +2634,11 @@ function statusTextStyle(tone, colors) {
   };
 }
 
-function safeCommandPreview(createOperation, translate = (key) => key) {
-  try {
-    const operation = createOperation();
-    return formatCommand(operation.command, operation.args);
-  } catch {
-    return translate("preview.incomplete");
-  }
+function accountStateTextStyle(tone, colors) {
+  return {
+    size: 13,
+    color: colors[tone] ?? colors.muted,
+  };
 }
 
 function commandOutput(result) {
@@ -1897,6 +2657,10 @@ function commandFailureMessage(result, translate = (key) => key) {
 
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
+}
+
+function compactText(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
 }
 
 function isInside(position, bounds) {

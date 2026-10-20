@@ -1,4 +1,4 @@
-export const DEFAULT_THEME = "git-orange";
+export const DEFAULT_THEME = "forest-green";
 
 const themes = Object.freeze({
   "git-orange": Object.freeze({

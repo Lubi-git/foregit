@@ -1,6 +1,31 @@
 const providers = Object.freeze({
-  github: { label: "GitHub CLI (gh)", command: "gh" },
-  gitlab: { label: "GitLab CLI (glab)", command: "glab" },
+  github: {
+    label: "GitHub",
+    command: "gh",
+    visibility: ["private", "public", "internal"],
+    connection: "cli",
+  },
+  bitbucket: {
+    label: "Bitbucket",
+    visibility: ["private", "public"],
+    connection: "api",
+  },
+  beanstalk: {
+    label: "Beanstalk",
+    visibility: ["private"],
+    connection: "api",
+  },
+  gitlab: {
+    label: "GitLab",
+    command: "glab",
+    visibility: ["private", "public", "internal"],
+    connection: "cli",
+  },
+  gitea: {
+    label: "Gitea",
+    visibility: ["private", "public"],
+    connection: "api",
+  },
 });
 
 const visibilities = Object.freeze([
@@ -13,11 +38,24 @@ export function getProviderOptions() {
   return Object.entries(providers).map(([id, provider]) => ({ id, label: provider.label }));
 }
 
-export function getVisibilityOptions(translate = defaultTranslate) {
-  return visibilities.map((visibility) => ({
+export function getVisibilityOptions(provider = "github", translate = defaultTranslate) {
+  if (typeof provider === "function") {
+    translate = provider;
+    provider = "github";
+  }
+  const allowed = providers[provider]?.visibility ?? [];
+  return visibilities.filter((visibility) => allowed.includes(visibility.id)).map((visibility) => ({
     ...visibility,
     label: translate(`visibility.${visibility.id}`),
   }));
+}
+
+export function getProvider(provider) {
+  return providers[provider] ?? null;
+}
+
+export function isCliProvider(provider) {
+  return providers[provider]?.connection === "cli";
 }
 
 export function validateRepositoryForm(form, translate = defaultTranslate) {
@@ -39,7 +77,11 @@ export function validateRepositoryForm(form, translate = defaultTranslate) {
     errors.push(translate("error.validNamespace"));
   }
 
-  if (!visibilities.some((candidate) => candidate.id === visibility)) {
+  if (namespace.includes("/") && isValidNamespace(namespace) && provider !== "gitlab") {
+    errors.push(translate("error.singleNamespace"));
+  }
+
+  if (!providers[provider]?.visibility.includes(visibility)) {
     errors.push(translate("error.validVisibility"));
   }
 
@@ -69,6 +111,10 @@ export function buildCreateRepositoryCommand(form, translate = defaultTranslate)
     return { command: providers.github.command, args };
   }
 
+  if (form.provider !== "gitlab") {
+    throw new Error(translate("error.providerUsesApi"));
+  }
+
   const args = ["repo", "create", target, visibilityFlag, "--skipGitInit"];
 
   if (description.length > 0) {
@@ -82,26 +128,63 @@ export function buildSshLoginCommand(provider, translate = defaultTranslate) {
   if (provider === "github") {
     return {
       command: providers.github.command,
-      args: ["auth", "login", "--web", "--git-protocol", "ssh"],
+      args: ["auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "ssh"],
     };
   }
 
   if (provider === "gitlab") {
     return {
       command: providers.gitlab.command,
-      args: ["auth", "login", "--web", "--git-protocol", "ssh"],
+      args: [
+        "auth",
+        "login",
+        "--hostname",
+        "gitlab.com",
+        "--web",
+        "--git-protocol",
+        "ssh",
+        "--setup-git-credential-helper",
+      ],
     };
   }
 
   throw new Error(translate("error.validProvider"));
 }
 
-export function buildAuthStatusCommand(provider, translate = defaultTranslate) {
-  if (!(provider in providers)) {
-    throw new Error(translate("error.validProvider"));
+export function buildGitCredentialSetupCommand(provider, translate = defaultTranslate) {
+  if (provider === "github") {
+    return { command: providers.github.command, args: ["auth", "setup-git", "--hostname", "github.com"] };
   }
 
-  return { command: providers[provider].command, args: ["auth", "status"] };
+  if (provider === "gitlab") {
+    return null;
+  }
+
+  throw new Error(translate("error.validProvider"));
+}
+
+export function buildLogoutCommand(provider, translate = defaultTranslate) {
+  if (provider === "github") {
+    return { command: providers.github.command, args: ["auth", "logout", "--hostname", "github.com"] };
+  }
+
+  if (provider === "gitlab") {
+    return { command: providers.gitlab.command, args: ["auth", "logout", "--hostname", "gitlab.com"] };
+  }
+
+  throw new Error(translate("error.validProvider"));
+}
+
+export function buildAuthStatusCommand(provider, translate = defaultTranslate) {
+  if (provider === "github") {
+    return { command: providers.github.command, args: ["auth", "status", "--active", "--hostname", "github.com"] };
+  }
+
+  if (provider === "gitlab") {
+    return { command: providers.gitlab.command, args: ["auth", "status", "--hostname", "gitlab.com"] };
+  }
+
+  throw new Error(translate("error.validProvider"));
 }
 
 function isValidNamespace(value) {
@@ -120,7 +203,9 @@ function defaultTranslate(key) {
     "error.validProvider": "Select a valid provider.",
     "error.validName": "The name may only use letters, numbers, periods, hyphens, and underscores.",
     "error.validNamespace": "The namespace contains an invalid path.",
+    "error.singleNamespace": "This provider requires a single account, organization, or workspace name.",
     "error.validVisibility": "Select a valid visibility.",
+    "error.providerUsesApi": "This provider uses its API instead of a command-line client.",
   };
   return messages[key] ?? key;
 }

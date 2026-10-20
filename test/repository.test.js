@@ -3,6 +3,8 @@ import test from "node:test";
 
 import {
   buildCreateRepositoryCommand,
+  buildGitCredentialSetupCommand,
+  buildLogoutCommand,
   buildSshLoginCommand,
   validateRepositoryForm,
 } from "../src/repository.js";
@@ -48,14 +50,47 @@ test("rechaza rutas y nombres peligrosos antes de crear el proceso", () => {
   assert.equal(errors.length, 2);
 });
 
+test("only GitLab accepts nested namespace paths", () => {
+  const errors = validateRepositoryForm({
+    provider: "github",
+    name: "foregit",
+    namespace: "team/tools",
+    visibility: "private",
+  });
+
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /single account/);
+});
+
 test("las órdenes de autenticación fijan SSH y el flujo web", () => {
   assert.deepEqual(buildSshLoginCommand("github"), {
     command: "gh",
-    args: ["auth", "login", "--web", "--git-protocol", "ssh"],
+    args: ["auth", "login", "--hostname", "github.com", "--web", "--git-protocol", "ssh"],
   });
   assert.deepEqual(buildSshLoginCommand("gitlab"), {
     command: "glab",
-    args: ["auth", "login", "--web", "--git-protocol", "ssh"],
+    args: [
+      "auth",
+      "login",
+      "--hostname",
+      "gitlab.com",
+      "--web",
+      "--git-protocol",
+      "ssh",
+      "--setup-git-credential-helper",
+    ],
+  });
+  assert.deepEqual(buildGitCredentialSetupCommand("github"), {
+    command: "gh",
+    args: ["auth", "setup-git", "--hostname", "github.com"],
+  });
+  assert.equal(buildGitCredentialSetupCommand("gitlab"), null);
+  assert.deepEqual(buildLogoutCommand("github"), {
+    command: "gh",
+    args: ["auth", "logout", "--hostname", "github.com"],
+  });
+  assert.deepEqual(buildLogoutCommand("gitlab"), {
+    command: "glab",
+    args: ["auth", "logout", "--hostname", "gitlab.com"],
   });
 });
-

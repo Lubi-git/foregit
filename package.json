@@ -1,7 +1,7 @@
 {
   "name": "foregit",
   "version": "0.1.0",
-  "description": "A Chymeral GUI for creating remote GitHub and GitLab repositories.",
+  "description": "A Chymeral GUI for creating and publishing repositories across Git hosting providers.",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -17,4 +17,3 @@
     "@chymeral/node-sdk": "^1.0.1"
   }
 }
-

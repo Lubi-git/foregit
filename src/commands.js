@@ -27,6 +27,7 @@ export function runCaptured(command, args, options = {}) {
     try {
       child = spawn(command, args, {
         cwd: options.cwd ?? process.cwd(),
+        env: options.env ?? process.env,
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -62,6 +63,7 @@ export function runInteractive(command, args, options = {}) {
     try {
       child = spawn(command, args, {
         cwd: options.cwd ?? process.cwd(),
+        env: options.env ?? process.env,
         shell: false,
         stdio: "inherit",
       });
@@ -99,4 +101,3 @@ function quoteForDisplay(argument) {
 
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
-

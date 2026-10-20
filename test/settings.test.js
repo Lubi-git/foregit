@@ -19,7 +19,7 @@ test("settings use the platform configuration directory", () => {
       homeDirectory: "/home/foregit",
       environment: { XDG_CONFIG_HOME: "/tmp/config" },
     }),
-    "/tmp/config/foregit/settings.json",
+    path.join("/tmp/config", "foregit", "settings.json"),
   );
   assert.equal(
     getSettingsPath({
@@ -27,7 +27,7 @@ test("settings use the platform configuration directory", () => {
       homeDirectory: "C:\\Users\\Foregit",
       environment: { APPDATA: "C:\\Users\\Foregit\\AppData\\Roaming" },
     }),
-    "C:\\Users\\Foregit\\AppData\\Roaming/foregit/settings.json",
+    path.join("C:\\Users\\Foregit\\AppData\\Roaming", "foregit", "settings.json"),
   );
 });
 

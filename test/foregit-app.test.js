@@ -163,6 +163,20 @@ test("solo dibuja de inmediato al recibir el primer tamaño válido", async () =
   assert.equal(deferredResizeCount, 1);
 });
 
+test("renders a navigable fallback before the host reports its first resize", async () => {
+  const app = new ForegitApp({});
+  let renders = 0;
+  app.queueRender = async () => {
+    renders += 1;
+    app.hasRendered = true;
+  };
+
+  await app.renderInitialFallback();
+
+  assert.deepEqual(app.viewport, { width: 760, height: 640 });
+  assert.equal(renders, 1);
+});
+
 test("usa todo el ancho disponible y solo agrega barras en el eje necesario", () => {
   const app = new ForegitApp({});
   app.viewport = { width: 900, height: 600 };
@@ -174,9 +188,9 @@ test("usa todo el ancho disponible y solo agrega barras en el eje necesario", ()
   assert.equal(metrics.contentViewportWidth, 884);
   assert.equal(metrics.contentViewportHeight, 600);
   assert.equal(metrics.appWidth, 884);
-  assert.equal(metrics.appHeight, 640);
+  assert.equal(metrics.appHeight, 798);
   assert.equal(metrics.maxX, 0);
-  assert.equal(metrics.maxY, 40);
+  assert.equal(metrics.maxY, 198);
 });
 
 test("mantiene un tamaño mínimo navegable en una ventana pequeña", async () => {
@@ -198,7 +212,7 @@ test("mantiene un tamaño mínimo navegable en una ventana pequeña", async () =
       ({ definition }) =>
         definition.kind === "empty" &&
         definition.properties.width === 760 &&
-        definition.properties.height === 640,
+        definition.properties.height === 798,
     ),
   );
   assert.ok(
@@ -206,7 +220,7 @@ test("mantiene un tamaño mínimo navegable en una ventana pequeña", async () =
       ({ definition }) =>
         definition.kind === "rectangle" &&
         definition.properties.width === 760 &&
-        definition.properties.height === 640,
+        definition.properties.height === 798,
     ),
   );
   assert.notEqual(app.chromeRoot, null);
@@ -224,6 +238,23 @@ test("adapta el marco a una ventana maximizada sin mostrar barras", () => {
   assert.equal(layout.appWidth, 1600);
   assert.equal(layout.appHeight, 900);
   assert.equal(layout.contentWidth, 1120);
+});
+
+test("the accounts tab shows state and lays out a third CLI action on a second row", async () => {
+  const client = createSceneClient();
+  const app = new ForegitApp(client);
+  app.viewport = { width: 960, height: 640 };
+  app.activeTab = "accounts";
+
+  await app.render();
+
+  assert.ok(client.created.some(({ definition }) => (
+    definition.kind === "text" && String(definition.text).startsWith("Account status:")
+  )));
+  const actions = app.buttonHitBoxes.filter(({ buttonId }) => buttonId.startsWith("accounts.github."));
+  assert.equal(actions.length, 3);
+  assert.equal(actions[0].y, actions[1].y);
+  assert.ok(actions[2].y > actions[0].y);
 });
 
 test("traduce los clics al lienzo fijo tras desplazarse", async () => {
@@ -487,7 +518,7 @@ test("una opción visible actualiza el selector y cierra el menú", async () => 
   await app.drawOpenSelectMenu();
   await app.hitBoxes.at(-1).activate();
 
-  assert.equal(app.repository.provider, "gitlab");
+  assert.equal(app.repository.provider, "gitea");
   assert.equal(app.openSelectId, null);
 });
 
@@ -496,7 +527,7 @@ test("settings apply language and theme immediately and persist them", async () 
   const saved = [];
   const app = new ForegitApp(client, {
     settingsStore: {
-      load: async () => ({ language: "en", theme: "git-orange" }),
+      load: async () => ({ language: "en", theme: "forest-green" }),
       save: async (preferences) => {
         saved.push({ ...preferences });
         return { ...preferences };
@@ -512,7 +543,7 @@ test("settings apply language and theme immediately and persist them", async () 
   await language.onChange();
 
   assert.equal(app.preferences.language, "es");
-  assert.deepEqual(saved[0], { language: "es", theme: "git-orange" });
+  assert.deepEqual(saved[0], { language: "es", theme: "forest-green" });
   assert.ok(client.created.some(({ definition }) => definition.text === "Opciones"));
 
   const theme = app.getFocusItems()[1];
