@@ -38,7 +38,10 @@ test("settings normalize unknown values and survive a save and load", async () =
   try {
     assert.deepEqual(normalizeSettings({ language: "fr", theme: "purple" }), DEFAULT_SETTINGS);
     await saveSettings({ language: "es", theme: "ocean-blue" }, { path: target });
-    assert.deepEqual(await loadSettings({ path: target }), { language: "es", theme: "ocean-blue" });
+    assert.deepEqual(await loadSettings({ path: target }), { language: "es", theme: "dark" });
+
+    await saveSettings({ language: "es", theme: "light" }, { path: target });
+    assert.deepEqual(await loadSettings({ path: target }), { language: "es", theme: "light" });
 
     await writeFile(target, "not json", "utf8");
     assert.deepEqual(await loadSettings({ path: target }), DEFAULT_SETTINGS);

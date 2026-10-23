@@ -1,8 +1,12 @@
-# foregit
+<p align="center">
+  <img src="branding/foregit-bosque.svg" alt="Foregit logo" width="144">
+</p>
 
-`foregit` is a JavaScript desktop GUI for [Chymeral](https://github.com/Chymeral/chymeral). It complements Git clients such as Gittyup: it creates a remote repository, turns a local project into a Git repository when needed, connects the remote, and pushes it without building shell command strings.
+# Foregit
 
-It uses [`@chymeral/node-sdk`](https://www.npmjs.com/package/@chymeral/node-sdk) directly. It is not a browser application, Electron application, or a wrapper around a shell script.
+Foregit is a branded desktop workspace for [Chymeral](https://github.com/Chymeral/chymeral). It complements Git clients such as Gittyup: it creates a remote repository, turns a local project into a Git repository when needed, connects the remote, and pushes it without building shell command strings.
+
+It uses [`@chymeral/node-sdk`](https://www.npmjs.com/package/@chymeral/node-sdk) directly. It is not a browser application, Electron application, or a wrapper around shell commands. Its dedicated launchers make Foregit the sole shell process of its Chymeral window, so it opens with its own title and icon and closes that window when the application exits.
 
 ## Workflows
 
@@ -42,12 +46,12 @@ The **Accounts** tab shows the current in-application account state. It can chec
 ## Requirements
 
 - Node.js 22 or newer.
-- Chymeral 1.0 or newer.
-- Git for **Create local project** and **Publish** workflows.
-- `gh` for GitHub operations.
-- `glab` for GitLab.com operations.
+- Chymeral 1.5.0 or newer for CLP v2.1 presentation and native window metadata.
+- Git only for **Create local project** and **Publish** workflows.
+- `gh` only for GitHub operations.
+- `glab` only for GitLab.com operations.
 
-`gh` and `glab` are only required for their respective providers. API-backed providers do not require an additional CLI. Foregit reports a missing executable instead of installing one.
+Git, `gh`, and `glab` are optional until a related workflow is used. API-backed providers do not require an additional CLI. **Settings** provides on-demand checks for each local tool; Foregit reports a missing executable instead of installing one.
 
 ## Run
 
@@ -57,23 +61,49 @@ Install dependencies once:
 npm install
 ```
 
-Start foregit from a terminal running inside Chymeral:
+Start the dedicated Foregit window:
 
-```text
-npm start
+```sh
+./scripts/launch-foregit.sh
 ```
 
-The included `scripts/run-in-chymeral.sh` is a POSIX convenience launcher for the portable Linux package. On Windows, start `npm start` from a Chymeral terminal so Node inherits the Chymeral connection variables.
+On Windows, run:
+
+```text
+scripts\launch-foregit.cmd
+```
+
+The Windows dedicated launcher needs the matching Chymeral checkout with its
+`.cmd` session-launcher fix. The public Chymeral `1.5.0` release still supports
+`npm start` from an existing terminal, but the direct application window will
+ship with the next Chymeral patch release.
+
+The launchers find `chymeral` / `chymeral.exe` on `PATH`. Set `CHYMERAL_BIN` to an executable path when using a portable Chymeral installation:
+
+```sh
+CHYMERAL_BIN=/path/to/chymeral ./scripts/launch-foregit.sh
+```
+
+```text
+set CHYMERAL_BIN=C:\path\to\chymeral.exe
+scripts\launch-foregit.cmd
+```
+
+Both launchers set `CHYMERAL_SHELL` to a Foregit session launcher. `Esc`, `Ctrl+Q`, the window close button, or a normal application exit therefore end Foregit's shell process; Chymeral then closes only that application window. `npm start` remains useful for development inside an already-open Chymeral terminal, where closing Foregit intentionally leaves the surrounding terminal alive.
+
+The Linux launcher selects X11/Xwayland by default so the native window can
+apply Foregit's icon as well as its title. Set `CHYMERAL_FORCE_X11=0` only when
+testing native Wayland; Chymeral preserves the title there but current winit
+backends do not expose dynamic application icons.
 
 Use the mouse or `Tab` to focus controls. `Enter` opens a selector or activates a button; arrow keys change a focused selector; `Esc` or `Ctrl+Q` closes the graphical session.
 
-The interface fills a maximized Chymeral window while keeping a readable form column. When a workflow needs more vertical room, the canvas becomes scrollable; use the mouse wheel or drag the themed scroll thumb. The layout has a minimum width of `760` logical pixels and remains navigable in smaller windows.
+Foregit uses a compact application layout rather than a terminal form: a persistent sidebar switches workflows, each workflow has a focused page header, and configuration, account state, and planned operation are separated into cards. When a workflow needs more vertical room, the canvas becomes scrollable; use the mouse wheel or drag the themed scroll thumb. The layout has a minimum width of `760` logical pixels and remains navigable in smaller windows.
 
-Open **Settings** to choose English or Spanish and one of the Git Orange, Ocean Blue, or Forest Green themes. These two preferences are stored in the platform configuration directory:
+Open **Settings** to choose English or Spanish and a neutral **Light** or **Dark** appearance. The same page can check Git, GitHub CLI, and GitLab CLI independently without making any of them a global dependency. Existing Git Orange, Ocean Blue, and Forest Green preferences migrate to Dark automatically. These two preferences are stored in the platform configuration directory:
 
 - Linux: `$XDG_CONFIG_HOME/foregit/settings.json` or `~/.config/foregit/settings.json`
 - Windows: `%APPDATA%\foregit\settings.json`
-- macOS: `~/Library/Application Support/foregit/settings.json`
 
 ## Safety and portability
 

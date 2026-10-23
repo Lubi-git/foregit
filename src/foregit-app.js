@@ -29,21 +29,48 @@ import { getTheme, getThemeOptions } from "./themes.js";
 
 const TAB_IDS = Object.freeze(["repository", "publish", "accounts", "license", "settings"]);
 
-const MIN_APP_WIDTH = 760;
-const MIN_APP_HEIGHT = 640;
-const CONTENT_MAX_WIDTH = 1_120;
+const MIN_APP_WIDTH = 1120;
+const MIN_APP_HEIGHT = 1020;
+const CONTENT_MAX_WIDTH = 980;
 const BACKDROP_EXTENT = 32_768;
 const SCROLLBAR_SIZE = 16;
 const SCROLL_LINE_STEP = 48;
+const PANE_BOTTOM_GAP = 16;
 const RESIZE_SETTLE_DELAY_MS = 150;
-const BUTTON_RADIUS = 9;
+const BUTTON_RADIUS = 10;
+const PANEL_INSET_RATIO = 0.014;
+const PANEL_INSET_MIN = 14;
+const PANEL_INSET_MAX = 18;
+const BRAND_NAME = "Foregit";
+const BRAND_INSET = 26;
+const BRAND_ICON_SIZE = 64;
+const BRAND_TITLE_GAP = 16;
+const TEXT_SIZE_DELTA = 1;
+const BRAND_TITLE_SIZE = 40;
+const PAGE_TITLE_SIZE = 24 + TEXT_SIZE_DELTA;
+const CONTROL_TEXT_SIZE = 15 + TEXT_SIZE_DELTA;
+const BUTTON_TEXT_SIZE = 15 + TEXT_SIZE_DELTA;
+const SECTION_TEXT_SIZE = 16 + TEXT_SIZE_DELTA;
+const BODY_TEXT_SIZE = 13 + TEXT_SIZE_DELTA;
+const LABEL_TEXT_SIZE = 14 + TEXT_SIZE_DELTA;
+const CAPTION_TEXT_SIZE = 12 + TEXT_SIZE_DELTA;
+const SELECT_ARROW_SIZE = 16 + TEXT_SIZE_DELTA;
+const FIELD_ROW_HEIGHT = 65;
+const FIELD_TOP_OFFSET = 22;
+const FIELD_HEIGHT = 40;
+const ACTION_ROW_HEIGHT = 60;
+const ACTION_BUTTON_HEIGHT = 47;
+const PAGE_HEADER_HEIGHT = 86;
+const STATUS_HEIGHT = 85;
 
 export class ForegitApp {
   constructor(client, {
     settingsStore = { load: loadSettings, save: saveSettings },
     operations = {},
+    brandingImage = null,
   } = {}) {
     this.client = client;
+    this.brandingImage = brandingImage;
     this.settingsStore = settingsStore;
     this.operations = {
       commandExists,
@@ -62,7 +89,10 @@ export class ForegitApp {
     this.colors = getTheme(this.preferences.theme);
     this.backdropRoot = null;
     this.root = null;
+    this.brandingRoot = null;
+    this.sidebarViewportRoot = null;
     this.tabsRoot = null;
+    this.contentViewportRoot = null;
     this.contentRoot = null;
     this.statusRoot = null;
     this.menuRoot = null;
@@ -79,22 +109,27 @@ export class ForegitApp {
     this.tabViews = new Map();
     this.statusView = null;
     this.accountStateView = null;
-    this.previewNode = null;
+    this.toolStateViews = new Map();
+    this.previewView = null;
     this.previewMaximumLength = 92;
     this.scrollViews = {
-      verticalThumb: null,
+      sidebarThumb: null,
+      contentThumb: null,
       horizontalThumb: null,
-      verticalThumbHitBox: null,
+      sidebarThumbHitBox: null,
+      contentThumbHitBox: null,
       horizontalThumbHitBox: null,
     };
     this.chromeMetrics = null;
+    this.paneMetrics = null;
     this.scrollDrag = null;
     this.pressedButtonId = null;
     this.roundedImageCache = new Map();
     this.layout = null;
     this.viewport = { width: 0, height: 0 };
-    this.scroll = { x: 0, y: 0 };
-    this.scrollTarget = { x: 0, y: 0 };
+    this.scroll = { x: 0, sidebarY: 0, contentY: 0 };
+    this.scrollTarget = { x: 0, sidebarY: 0, contentY: 0 };
+    this.lastPointerPosition = { x: 0, y: 0 };
     this.resizeTimer = null;
     this.hasRendered = false;
     this.sceneSuspended = false;
@@ -166,6 +201,11 @@ export class ForegitApp {
       beanstalk: { kind: "unknown", detail: "" },
       gitlab: { kind: "unknown", detail: "" },
       gitea: { kind: "unknown", detail: "" },
+    };
+    this.toolStates = {
+      git: "unchecked",
+      githubCli: "unchecked",
+      gitlabCli: "unchecked",
     };
     this.license = {
       licenseId: "mit",
@@ -310,12 +350,16 @@ export class ForegitApp {
   }
 
   async handleEvent(event) {
-    if (event.kind === "pointer_move" && this.scrollDrag !== null) {
-      await this.dragScrollbarTo(event.position);
+    if (event.kind === "pointer_move") {
+      this.lastPointerPosition = event.position;
+      if (this.scrollDrag !== null) {
+        await this.dragScrollbarTo(event.position);
+      }
       return;
     }
 
     if (event.kind === "pointer_press" && event.button.kind === "primary") {
+      this.lastPointerPosition = event.position;
       await this.pressButtonAt(event.position);
       return;
     }
@@ -324,6 +368,7 @@ export class ForegitApp {
       event.kind === "pointer_release" &&
       event.button.kind === "primary"
     ) {
+      this.lastPointerPosition = event.position;
       if (this.scrollDrag !== null) {
         await this.endScrollDrag();
       }
@@ -342,11 +387,13 @@ export class ForegitApp {
       event.event.kind === "pointer_press" &&
       event.event.button.kind === "primary"
     ) {
+      this.lastPointerPosition = event.event.position;
       await this.activateAt(event.event.position);
       return;
     }
 
     if (event.kind === "scroll") {
+      this.lastPointerPosition = event.position;
       await this.handleScroll(event);
       return;
     }
@@ -366,27 +413,25 @@ export class ForegitApp {
       return;
     }
 
-    const contentPosition = {
-      x: position.x + this.scroll.x,
-      y: position.y + this.scroll.y,
-    };
     const hitBox = [...this.hitBoxes]
       .reverse()
-      .find((candidate) => isInside(contentPosition, candidate));
+      .find((candidate) => (
+        this.isInsideHitBoxScope(position, candidate) &&
+        isInside(this.positionForHitBox(position, candidate), candidate)
+      ));
 
     if (hitBox !== undefined) {
-      await hitBox.activate(contentPosition);
+      await hitBox.activate(this.positionForHitBox(position, hitBox));
     }
   }
 
   async pressButtonAt(position) {
-    const contentPosition = {
-      x: position.x + this.scroll.x,
-      y: position.y + this.scroll.y,
-    };
     const hitBox = [...this.buttonHitBoxes]
       .reverse()
-      .find((candidate) => isInside(contentPosition, candidate));
+      .find((candidate) => (
+        this.isInsideHitBoxScope(position, candidate) &&
+        isInside(this.positionForHitBox(position, candidate), candidate)
+      ));
 
     if (hitBox !== undefined) {
       await this.setPressedButton(hitBox.buttonId);
@@ -412,26 +457,41 @@ export class ForegitApp {
 
   async handleScroll(event) {
     const metrics = this.getScrollMetrics();
+    const paneMetrics = this.getPaneScrollMetrics(this.layout ?? this.getLayout(metrics));
     const multiplier = event.unit === "line" ? SCROLL_LINE_STEP : 1;
     const next = { ...this.scroll };
+    const changedAxes = new Set();
+    const modifiers = event.modifiers ?? {};
+    const horizontalOnly = modifiers.shift || modifiers.control;
 
-    if (event.modifiers.shift && metrics.maxX > 0) {
+    if (horizontalOnly && metrics.maxX > 0) {
       const delta = event.delta.x === 0 ? event.delta.y : event.delta.x;
       next.x = clamp(this.scroll.x - delta * multiplier, 0, metrics.maxX);
+      if (next.x !== this.scroll.x) {
+        changedAxes.add("horizontal");
+      }
     } else {
       next.x = clamp(this.scroll.x - event.delta.x * multiplier, 0, metrics.maxX);
-      next.y = clamp(this.scroll.y - event.delta.y * multiplier, 0, metrics.maxY);
+      if (next.x !== this.scroll.x) {
+        changedAxes.add("horizontal");
+      }
 
-      if (metrics.maxY === 0 && metrics.maxX > 0 && event.delta.x === 0) {
-        next.x = clamp(this.scroll.x - event.delta.y * multiplier, 0, metrics.maxX);
+      if (event.delta.x === 0 && event.delta.y !== 0) {
+        const pane = this.getScrollPaneAt(event.position ?? this.lastPointerPosition, paneMetrics);
+        const scrollKey = pane === "sidebar" ? "sidebarY" : "contentY";
+        const maximum = paneMetrics[pane].maxY;
+        next[scrollKey] = clamp(this.scroll[scrollKey] - event.delta.y * multiplier, 0, maximum);
+        if (next[scrollKey] !== this.scroll[scrollKey]) {
+          changedAxes.add(pane);
+        }
       }
     }
 
-    if (next.x === this.scroll.x && next.y === this.scroll.y) {
+    if (changedAxes.size === 0) {
       return;
     }
 
-    await this.setScrollPosition(next, metrics);
+    await this.setScrollPosition(next, metrics, paneMetrics, changedAxes);
   }
 
   async handleKey(event) {
@@ -477,11 +537,11 @@ export class ForegitApp {
 
     if (item.kind === "select" && (namedKey === "arrowdown" || namedKey === "arrowup")) {
       item.cycle(namedKey === "arrowdown" ? 1 : -1);
-      if (await item.onChange?.()) {
+      if (await item.onChange?.(item)) {
         return;
       }
       await this.updateFieldVisual(item.id);
-      await this.updateRepositoryPreview();
+      await this.refreshSelectDependents(item.id);
 
       if (this.openSelectId === item.id) {
         await this.rebuildOpenSelectMenu();
@@ -496,8 +556,7 @@ export class ForegitApp {
     if (namedKey === "backspace") {
       item.set(item.get().slice(0, -1));
       await this.updateFieldVisual(item.id);
-      await this.refreshAccountState();
-      await this.updateRepositoryPreview();
+      await this.refreshTextDependents(item.id);
       return;
     }
 
@@ -509,8 +568,7 @@ export class ForegitApp {
     if (text.length > 0) {
       item.set(item.get() + text);
       await this.updateFieldVisual(item.id);
-      await this.refreshAccountState();
-      await this.updateRepositoryPreview();
+      await this.refreshTextDependents(item.id);
     }
   }
 
@@ -540,7 +598,7 @@ export class ForegitApp {
       ];
     }
 
-    return [
+    const settingsItems = [
       selectItem(
         "settings.language",
         this.t("settings.language"),
@@ -558,6 +616,50 @@ export class ForegitApp {
         () => this.savePreferences(),
       ),
     ];
+
+    for (const toolId of ["git", "githubCli", "gitlabCli"]) {
+      const tool = this.getToolCheck(toolId);
+      settingsItems.push(actionItem(
+        `settings.check.${toolId}`,
+        this.t("tool.check", { tool: tool.label }),
+        () => this.checkTool(toolId),
+        { variant: "secondary", toolId },
+      ));
+    }
+
+    return settingsItems;
+  }
+
+  getToolCheck(toolId) {
+    const checks = {
+      git: {
+        command: "git",
+        label: this.t("tool.git"),
+        description: this.t("tool.gitDescription"),
+      },
+      githubCli: {
+        command: "gh",
+        label: this.t("tool.githubCli"),
+        description: this.t("tool.githubCliDescription"),
+      },
+      gitlabCli: {
+        command: "glab",
+        label: this.t("tool.gitlabCli"),
+        description: this.t("tool.gitlabCliDescription"),
+      },
+    };
+    return checks[toolId];
+  }
+
+  getToolStatePresentation(toolId) {
+    const state = this.toolStates[toolId] ?? "unchecked";
+    if (state === "available") {
+      return { message: this.t("tool.stateAvailable"), tone: "success" };
+    }
+    if (state === "unavailable") {
+      return { message: this.t("tool.stateUnavailable"), tone: "warning" };
+    }
+    return { message: this.t("tool.stateUnchecked"), tone: "muted" };
   }
 
   getCreateItems() {
@@ -569,7 +671,7 @@ export class ForegitApp {
         form,
         "provider",
         getProviderOptions(),
-        () => this.handleWorkflowStructureChange(form),
+        (item) => this.handleWorkflowChange(form, "repository", item),
       ),
       selectItem(
         "repository.mode",
@@ -580,7 +682,7 @@ export class ForegitApp {
           { id: "remote", label: this.t("repository.remoteOnly") },
           { id: "local", label: this.t("repository.localProject") },
         ],
-        () => this.handleWorkflowStructureChange(form),
+        (item) => this.handleWorkflowChange(form, "repository", item),
       ),
     ];
 
@@ -617,7 +719,7 @@ export class ForegitApp {
         form,
         "provider",
         getProviderOptions(),
-        () => this.handleWorkflowStructureChange(form),
+        (item) => this.handleWorkflowChange(form, "publish", item),
       ),
       textItem(
         "publish.directory",
@@ -639,7 +741,7 @@ export class ForegitApp {
       selectItem("publish.replaceRemote", this.t("publish.replaceRemote"), form, "replaceRemote", this.getYesNoOptions()),
       selectItem("publish.commitChanges", this.t("publish.commitChanges"), form, "commitChanges", this.getYesNoOptions()),
       ...this.getStarterItems(form, "publish"),
-      actionItem("publish.inspect", this.t("publish.inspect"), () => this.inspectPublishProject()),
+      actionItem("publish.inspect", this.t("publish.inspect"), () => this.inspectPublishProject(), { variant: "secondary" }),
       actionItem("publish.action", this.t("publish.action"), () => this.publishProject()),
     ];
     return items;
@@ -714,7 +816,7 @@ export class ForegitApp {
         form,
         "licenseId",
         options,
-        () => this.handleWorkflowStructureChange(form),
+        (item) => this.handleWorkflowChange(form, prefix, item),
       ),
     ];
     if (form.licenseId !== "none") {
@@ -742,15 +844,15 @@ export class ForegitApp {
         this.accounts,
         "provider",
         getProviderOptions(),
-        () => this.handleAccountProviderChange(),
+        (item) => this.handleAccountChange(item),
       ),
     ];
 
     if (provider === "github" || provider === "gitlab") {
       items.push(
         actionItem(`accounts.${provider}.login`, this.t(`ssh.${provider}Login`), () => this.startSshLogin(provider)),
-        actionItem(`accounts.${provider}.status`, this.t(`ssh.${provider}Status`), () => this.checkAuthStatus(provider)),
-        actionItem(`accounts.${provider}.logout`, this.t("account.signOut"), () => this.logoutSystemAccount(provider)),
+        actionItem(`accounts.${provider}.status`, this.t(`ssh.${provider}Status`), () => this.checkAuthStatus(provider), { variant: "secondary" }),
+        actionItem(`accounts.${provider}.logout`, this.t("account.signOut"), () => this.logoutSystemAccount(provider), { variant: "secondary" }),
       );
       return items;
     }
@@ -769,7 +871,7 @@ export class ForegitApp {
             { id: "basic", label: this.t("account.basic") },
             { id: "bearer", label: this.t("account.bearer") },
           ],
-          () => this.handleAccountStructureChange(),
+          (item) => this.handleAccountChange(item),
         ),
       );
     } else if (provider === "beanstalk") {
@@ -787,7 +889,7 @@ export class ForegitApp {
 
     items.push(
       actionItem("accounts.verify", this.t("account.verify"), () => this.verifyAccountConnection()),
-      actionItem("accounts.clearToken", this.t("account.clearToken"), () => this.clearSessionToken()),
+      actionItem("accounts.clearToken", this.t("account.clearToken"), () => this.clearSessionToken(), { variant: "secondary" }),
     );
     return items;
   }
@@ -852,34 +954,55 @@ export class ForegitApp {
       return;
     }
     const presentation = this.getAccountStatePresentation();
-    await this.updateNode(this.accountStateView.node, {
-      text: truncate(presentation.message, this.accountStateView.maximumLength),
-      textStyle: accountStateTextStyle(presentation.tone, this.colors),
-    });
+    const text = truncate(presentation.message, this.accountStateView.maximumLength);
+    const changes = {};
+
+    if (this.accountStateView.text !== text) {
+      changes.text = text;
+    }
+    if (this.accountStateView.tone !== presentation.tone) {
+      changes.textStyle = accountStateTextStyle(presentation.tone, this.colors);
+    }
+    if (Object.keys(changes).length === 0) {
+      return;
+    }
+
+    await this.updateNode(this.accountStateView.node, changes);
+    this.accountStateView.text = text;
+    this.accountStateView.tone = presentation.tone;
   }
 
-  async handleWorkflowStructureChange(form) {
+  async handleWorkflowChange(form, prefix, item) {
     this.normalizeWorkflowVisibility(form);
-    await this.closeSelectMenu();
-    if (this.layout !== null && this.root !== null) {
+    const structureChanged = this.layout !== null && this.root !== null && this.hasContentStructureChanged();
+    await this.closeSelectMenu({ refreshField: !structureChanged });
+
+    if (structureChanged) {
       await this.refreshContentLayout();
+      return true;
     }
+
+    if (item.id === `${prefix}.provider`) {
+      this.replaceSelectOptions(
+        `${prefix}.visibility`,
+        getVisibilityOptions(form.provider, (key, values) => this.t(key, values)),
+      );
+      await this.updateFieldVisual(`${prefix}.visibility`);
+    }
+    await this.updateFieldVisual(item.id);
+    await this.refreshSelectDependents(item.id);
     return true;
   }
 
-  async handleAccountProviderChange() {
-    await this.closeSelectMenu();
-    if (this.layout !== null && this.root !== null) {
+  async handleAccountChange(item) {
+    const structureChanged = this.layout !== null && this.root !== null && this.hasContentStructureChanged();
+    await this.closeSelectMenu({ refreshField: !structureChanged });
+    if (structureChanged) {
       await this.refreshContentLayout();
+      return true;
     }
-    return true;
-  }
 
-  async handleAccountStructureChange() {
-    await this.closeSelectMenu();
-    if (this.layout !== null && this.root !== null) {
-      await this.refreshContentLayout();
-    }
+    await this.updateFieldVisual(item.id);
     return true;
   }
 
@@ -890,19 +1013,55 @@ export class ForegitApp {
     }
   }
 
-  needsLayoutRefresh() {
-    if (this.layout === null) {
+  needsContentViewportRebuild() {
+    if (this.layout === null || this.paneMetrics === null) {
       return false;
     }
-    return this.getRequiredAppHeight() > this.layout.appHeight;
+    const next = this.getPaneScrollMetrics(this.layout).content;
+    const current = this.paneMetrics.content;
+    return next.showVertical !== current.showVertical || next.documentWidth !== current.documentWidth;
   }
 
   async refreshContentLayout() {
-    if (this.needsLayoutRefresh()) {
-      await this.queueRender();
+    await this.rebuildContent({
+      replaceViewport: this.needsContentViewportRebuild(),
+    });
+  }
+
+  hasContentStructureChanged() {
+    if (this.contentRoot === null) {
+      return false;
+    }
+
+    const expected = this.getFocusItems().map((item) => item.id).sort();
+    const rendered = [...this.fieldViews.keys(), ...this.buttonViews.keys()].sort();
+    return expected.length !== rendered.length || expected.some((id, index) => id !== rendered[index]);
+  }
+
+  replaceSelectOptions(fieldId, options) {
+    const view = this.fieldViews.get(fieldId);
+    if (view === undefined || view.item.kind !== "select") {
       return;
     }
-    await this.rebuildContent();
+
+    view.item.options.splice(0, view.item.options.length, ...options);
+  }
+
+  async refreshTextDependents(fieldId) {
+    if (fieldId.endsWith(".token")) {
+      await this.refreshAccountState();
+    }
+  }
+
+  async refreshSelectDependents(fieldId) {
+    if (
+      fieldId === "repository.provider" ||
+      fieldId === "repository.mode" ||
+      fieldId === "repository.transport" ||
+      fieldId === "publish.transport"
+    ) {
+      await this.updateRepositoryPreview();
+    }
   }
 
   getFocusedItem() {
@@ -940,13 +1099,10 @@ export class ForegitApp {
     this.activeTab = tabId;
     this.focusId = this.getFocusItems()[0].id;
     await this.closeSelectMenu();
-    if (this.needsLayoutRefresh()) {
-      await this.queueRender();
-      return;
-    }
+    const replaceViewport = this.needsContentViewportRebuild();
     await this.updateTabVisual(previousTabId);
     await this.updateTabVisual(tabId);
-    await this.rebuildContent();
+    await this.rebuildContent({ replaceViewport });
   }
 
   async render() {
@@ -980,7 +1136,7 @@ export class ForegitApp {
         kind: "empty",
         properties: {
           x: scrollTranslation(this.scroll.x),
-          y: scrollTranslation(this.scroll.y),
+          y: 0,
           width: this.layout.appWidth,
           height: this.layout.appHeight,
           clipChildren: false,
@@ -991,29 +1147,38 @@ export class ForegitApp {
     );
     this.root = root.node;
 
-    await this.drawStaticFrame();
+    this.brandingRoot = await this.createChildRoot(30);
+    await this.drawStaticFrame(metrics);
 
-    this.tabsRoot = await this.createChildRoot(10);
+    this.paneMetrics = this.getPaneScrollMetrics(this.layout);
+    this.clampScroll(metrics, this.paneMetrics);
+
+    this.sidebarViewportRoot = await this.createPaneViewport("sidebar", 10);
+    this.tabsRoot = await this.createPaneContentRoot("sidebar");
     await this.withDrawRoot(this.tabsRoot, async () => {
-      await this.drawTabs(this.layout.contentX, this.layout.tabsY, this.layout.contentWidth);
+      await this.drawTabs(0, 0, this.paneMetrics.sidebar.documentWidth);
     });
+    await this.drawPaneScrollbar("sidebar", this.sidebarViewportRoot);
 
-    this.contentRoot = await this.createChildRoot(0);
+    this.contentViewportRoot = await this.createPaneViewport("content", 0);
+    this.contentRoot = await this.createPaneContentRoot("content");
     await this.withDrawRoot(this.contentRoot, async () => {
       await this.drawActiveContent(
-        this.layout.contentX,
-        this.layout.contentY,
-        this.layout.contentWidth,
+        0,
+        0,
+        this.paneMetrics.content.documentWidth,
       );
     });
+    await this.drawPaneScrollbar("content", this.contentViewportRoot);
 
-    this.statusRoot = await this.createChildRoot(20);
+    this.statusRoot = await this.createChildRoot(20, this.root, {
+      x: this.layout.contentX,
+      y: this.layout.statusY,
+      width: this.layout.contentWidth,
+      height: STATUS_HEIGHT,
+    });
     await this.withDrawRoot(this.statusRoot, async () => {
-      await this.drawStatus(
-        this.layout.contentX,
-        this.layout.statusY,
-        this.layout.contentWidth,
-      );
+      await this.drawStatus(0, 0, this.layout.contentWidth);
     });
 
     await this.drawOpenSelectMenu();
@@ -1024,8 +1189,25 @@ export class ForegitApp {
     await this.render();
   }
 
-  async drawStaticFrame() {
+  async drawStaticFrame(metrics) {
+    const initialLayout = this.layout;
+    const brandX = initialLayout.sidebarX + BRAND_INSET;
+    const title = await this.withDrawRoot(this.brandingRoot, async () => this.createTextNode(
+      brandX + BRAND_ICON_SIZE + BRAND_TITLE_GAP,
+      initialLayout.titleY,
+      BRAND_NAME,
+      {
+        size: BRAND_TITLE_SIZE,
+        weight: "bold",
+        color: this.colors.text,
+      },
+    ));
+    const titleWidth = validTextWidth(title.textMetrics?.width)
+      ? title.textMetrics.width
+      : estimatedTextWidth(BRAND_NAME, BRAND_TITLE_SIZE);
+    this.layout = this.getLayout(metrics, titleWidth);
     const layout = this.layout;
+
     await this.withDrawRoot(this.root, async () => {
       await this.rectangle(0, 0, layout.appWidth, layout.appHeight, this.colors.background, true);
       await this.rectangle(
@@ -1036,13 +1218,30 @@ export class ForegitApp {
         this.colors.panel,
         false,
       );
-      await this.text(layout.contentX, layout.titleY, "Foregit", {
-        size: 30,
-        weight: "bold",
-        color: this.colors.accent,
-      });
-      await this.text(layout.contentX, layout.subtitleY, this.t("header.subtitle"), {
-        size: 15,
+      await this.rectangle(
+        layout.sidebarX,
+        layout.panelY,
+        layout.sidebarWidth,
+        layout.panelHeight,
+        this.colors.sidebar,
+        false,
+      );
+      await this.rectangle(
+        layout.sidebarX + layout.sidebarWidth - 1,
+        layout.panelY,
+        1,
+        layout.panelHeight,
+        this.colors.border,
+        false,
+      );
+    });
+
+    await this.withDrawRoot(this.brandingRoot, async () => {
+      if (this.brandingImage !== null) {
+        await this.image(brandX, layout.panelY + 26, BRAND_ICON_SIZE, BRAND_ICON_SIZE, this.brandingImage);
+      }
+      await this.text(brandX, layout.panelY + 112, this.t("header.subtitle"), {
+        size: LABEL_TEXT_SIZE,
         color: this.colors.muted,
       });
     });
@@ -1061,7 +1260,7 @@ export class ForegitApp {
     );
   }
 
-  async createChildRoot(zIndex) {
+  async createChildRoot(zIndex, parent = this.root, properties = {}) {
     const layout = this.layout ?? this.getLayout();
     const child = await this.client.createNode(
       {
@@ -1073,19 +1272,45 @@ export class ForegitApp {
           height: layout.appHeight,
           clipChildren: false,
           inputPassthrough: true,
+          ...properties,
           zIndex,
         },
       },
-      { parent: this.root },
+      { parent },
     );
     return child.node;
+  }
+
+  async createPaneViewport(paneName, zIndex) {
+    const pane = this.paneMetrics[paneName];
+    return this.createChildRoot(zIndex, this.root, {
+      x: pane.x,
+      y: pane.y,
+      width: pane.viewportWidth,
+      height: pane.viewportHeight,
+      clipChildren: true,
+    });
+  }
+
+  async createPaneContentRoot(paneName) {
+    const pane = this.paneMetrics[paneName];
+    const scrollKey = paneName === "sidebar" ? "sidebarY" : "contentY";
+    const viewportRoot = paneName === "sidebar"
+      ? this.sidebarViewportRoot
+      : this.contentViewportRoot;
+    return this.createChildRoot(0, viewportRoot, {
+      x: 0,
+      y: scrollTranslation(this.scroll[scrollKey]),
+      width: pane.documentWidth,
+      height: pane.documentHeight,
+    });
   }
 
   async withDrawRoot(root, draw) {
     const previousRoot = this.drawRoot;
     this.drawRoot = root;
     try {
-      await draw();
+      return await draw();
     } finally {
       this.drawRoot = previousRoot;
     }
@@ -1094,72 +1319,124 @@ export class ForegitApp {
   getScrollMetrics() {
     const viewportWidth = Math.max(1, this.viewport.width);
     const viewportHeight = Math.max(1, this.viewport.height);
-    let showVertical = false;
-    let showHorizontal = false;
-
-    for (let index = 0; index < 3; index += 1) {
-      const metrics = this.createScrollMetrics(
-        viewportWidth,
-        viewportHeight,
-        showVertical,
-        showHorizontal,
-      );
-      const nextVertical = metrics.appHeight > metrics.contentViewportHeight;
-      const nextHorizontal = metrics.appWidth > metrics.contentViewportWidth;
-
-      if (nextVertical === showVertical && nextHorizontal === showHorizontal) {
-        return metrics;
-      }
-      showVertical = nextVertical;
-      showHorizontal = nextHorizontal;
-    }
-
-    return this.createScrollMetrics(viewportWidth, viewportHeight, showVertical, showHorizontal);
-  }
-
-  createScrollMetrics(viewportWidth, viewportHeight, showVertical, showHorizontal) {
-    const contentViewportWidth = Math.max(1, viewportWidth - (showVertical ? SCROLLBAR_SIZE : 0));
+    const appWidth = Math.max(MIN_APP_WIDTH, viewportWidth);
+    const showHorizontal = appWidth > viewportWidth;
+    const contentViewportWidth = viewportWidth;
     const contentViewportHeight = Math.max(1, viewportHeight - (showHorizontal ? SCROLLBAR_SIZE : 0));
-    const appWidth = Math.max(MIN_APP_WIDTH, contentViewportWidth);
-    const appHeight = Math.max(this.getRequiredAppHeight(), contentViewportHeight);
+    const appHeight = contentViewportHeight;
     return {
       viewportWidth,
       viewportHeight,
-      showVertical,
+      showVertical: false,
       showHorizontal,
       contentViewportWidth,
       contentViewportHeight,
       appWidth,
       appHeight,
       maxX: Math.max(0, appWidth - contentViewportWidth),
-      maxY: Math.max(0, appHeight - contentViewportHeight),
+      maxY: 0,
     };
   }
 
-  getRequiredAppHeight() {
-    if (this.activeTab === "repository" || this.activeTab === "publish" || this.activeTab === "accounts") {
-      const items = this.getFocusItems();
-      const fieldCount = items.filter((item) => item.kind !== "action").length;
-      const actionCount = items.length - fieldCount;
-      const actionRows = Math.max(1, Math.ceil(actionCount / 2));
-      if (this.activeTab === "accounts") {
-        return Math.max(MIN_APP_HEIGHT, 410 + fieldCount * 57 + actionRows * 58);
-      }
-      return Math.max(MIN_APP_HEIGHT, 400 + fieldCount * 57 + actionRows * 56);
-    }
-    return MIN_APP_HEIGHT;
+  getPaneScrollMetrics(layout = this.layout ?? this.getLayout()) {
+    const panelBottom = layout.panelY + layout.panelHeight;
+    const sidebarViewportHeight = Math.max(1, panelBottom - layout.tabsY - PANE_BOTTOM_GAP);
+    const contentViewportHeight = Math.max(1, layout.statusY - layout.contentY - PANE_BOTTOM_GAP);
+    return {
+      sidebar: this.createPaneScrollMetrics({
+        x: layout.sidebarX,
+        y: layout.tabsY,
+        width: layout.sidebarWidth,
+        viewportHeight: sidebarViewportHeight,
+        documentHeight: this.getSidebarDocumentHeight(),
+      }),
+      content: this.createPaneScrollMetrics({
+        x: layout.contentX,
+        y: layout.contentY,
+        width: layout.contentWidth,
+        viewportHeight: contentViewportHeight,
+        documentHeight: this.getContentDocumentHeight(),
+      }),
+    };
   }
 
-  getLayout(metrics = this.getScrollMetrics()) {
-    const panelInset = clamp(Math.round(Math.min(metrics.appWidth, metrics.appHeight) * 0.038), 24, 48);
+  createPaneScrollMetrics({ x, y, width, viewportHeight, documentHeight }) {
+    const showVertical = documentHeight > viewportHeight;
+    const documentWidth = Math.max(1, width - (showVertical ? SCROLLBAR_SIZE : 0));
+    return {
+      x,
+      y,
+      width,
+      viewportWidth: width,
+      viewportHeight,
+      documentWidth,
+      documentHeight,
+      showVertical,
+      maxY: Math.max(0, documentHeight - viewportHeight),
+    };
+  }
+
+  getSidebarDocumentHeight() {
+    const tabHeight = 48;
+    const gap = 8;
+    return this.getTabItems().length * (tabHeight + gap) - gap + 24;
+  }
+
+  getContentDocumentHeight() {
+    const items = this.getFocusItems();
+    const fields = items.filter((item) => item.kind !== "action");
+    const actions = items.filter((item) => item.kind === "action");
+    const cardY = PAGE_HEADER_HEIGHT;
+
+    if (this.activeTab === "repository" || this.activeTab === "publish") {
+      const actionY = cardY + 56 + fields.length * FIELD_ROW_HEIGHT + 4;
+      const actionRows = Math.max(1, Math.ceil(actions.length / 2));
+      const cardHeight = actionY - cardY + actionRows * ACTION_ROW_HEIGHT + 22;
+      return cardY + cardHeight + 18 + 70 + 24;
+    }
+
+    if (this.activeTab === "license") {
+      const actionY = cardY + 56 + fields.length * FIELD_ROW_HEIGHT + 4;
+      return actionY + ACTION_ROW_HEIGHT + 22 + 24;
+    }
+
+    if (this.activeTab === "accounts") {
+      const stateY = cardY + 80;
+      const accountCardY = stateY + 84;
+      const actionY = accountCardY + 56 + fields.length * FIELD_ROW_HEIGHT + 4;
+      const actionRows = Math.max(1, Math.ceil(actions.length / 2));
+      const commandHeight = this.accounts.provider === "github" || this.accounts.provider === "gitlab" ? 30 : 0;
+      return actionY + actionRows * ACTION_ROW_HEIGHT + 22 + commandHeight + 24;
+    }
+
+    const preferencesHeight = fields.length * FIELD_ROW_HEIGHT + 68;
+    const toolingY = cardY + preferencesHeight + 18;
+    return toolingY + 88 + actions.length * 78 + 24;
+  }
+
+  getLayout(metrics = this.getScrollMetrics(), brandTitleWidth = estimatedTextWidth(BRAND_NAME, BRAND_TITLE_SIZE)) {
+    const panelInset = clamp(
+      Math.round(Math.min(metrics.appWidth, metrics.appHeight) * PANEL_INSET_RATIO),
+      PANEL_INSET_MIN,
+      PANEL_INSET_MAX,
+    );
     const panelX = panelInset;
     const panelY = panelInset;
     const panelWidth = metrics.appWidth - panelInset * 2;
-    const panelHeight = metrics.appHeight - panelInset * 2;
-    const contentPadding = clamp(Math.round(panelWidth * 0.026), 24, 40);
-    const availableContentWidth = Math.max(1, panelWidth - contentPadding * 2);
+    const panelHeight = Math.max(1, metrics.appHeight - panelInset * 2);
+    const sidebarWidth = Math.ceil(
+      BRAND_INSET + BRAND_ICON_SIZE + BRAND_TITLE_GAP + brandTitleWidth + panelInset,
+    );
+    const contentPadding = clamp(Math.round(panelWidth * 0.034), 30, 48);
+    const availableContentWidth = Math.max(1, panelWidth - sidebarWidth - contentPadding * 2);
     const contentWidth = Math.min(CONTENT_MAX_WIDTH, availableContentWidth);
-    const contentX = panelX + (panelWidth - contentWidth) / 2;
+    const contentX = panelX + sidebarWidth + contentPadding;
+
+    const contentY = panelY + 36;
+    const statusY = Math.max(
+      contentY + PANE_BOTTOM_GAP + 1,
+      panelY + panelHeight - STATUS_HEIGHT - PANE_BOTTOM_GAP,
+    );
 
     return {
       appWidth: metrics.appWidth,
@@ -1168,65 +1445,146 @@ export class ForegitApp {
       panelY,
       panelWidth,
       panelHeight,
+      sidebarX: panelX,
+      sidebarWidth,
       contentX,
       contentWidth,
-      titleY: panelY + 20,
-      subtitleY: panelY + 56,
-      tabsY: panelY + 86,
-      contentY: panelY + 138,
-      statusY: panelY + panelHeight - 78,
+      titleY: panelY + 38,
+      tabsY: panelY + 154,
+      contentY,
+      statusY,
     };
   }
 
-  clampScroll(metrics = this.getScrollMetrics()) {
+  clampScroll(metrics = this.getScrollMetrics(), paneMetrics = this.paneMetrics) {
+    const panes = paneMetrics ?? this.getPaneScrollMetrics(this.layout ?? this.getLayout(metrics));
     this.scroll = {
       x: clamp(this.scroll.x, 0, metrics.maxX),
-      y: clamp(this.scroll.y, 0, metrics.maxY),
+      sidebarY: clamp(this.scroll.sidebarY, 0, panes.sidebar.maxY),
+      contentY: clamp(this.scroll.contentY, 0, panes.content.maxY),
     };
     this.scrollTarget = {
       x: clamp(this.scrollTarget.x, 0, metrics.maxX),
-      y: clamp(this.scrollTarget.y, 0, metrics.maxY),
+      sidebarY: clamp(this.scrollTarget.sidebarY, 0, panes.sidebar.maxY),
+      contentY: clamp(this.scrollTarget.contentY, 0, panes.content.maxY),
     };
+  }
+
+  getScrollPaneAt(position, paneMetrics = this.paneMetrics ?? this.getPaneScrollMetrics()) {
+    const sceneX = position.x + this.scroll.x;
+    const sidebarDistance = distanceToInterval(
+      sceneX,
+      paneMetrics.sidebar.x,
+      paneMetrics.sidebar.x + paneMetrics.sidebar.viewportWidth,
+    );
+    const contentDistance = distanceToInterval(
+      sceneX,
+      paneMetrics.content.x,
+      paneMetrics.content.x + paneMetrics.content.viewportWidth,
+    );
+    return sidebarDistance < contentDistance ? "sidebar" : "content";
+  }
+
+  getPanePosition(position, paneName) {
+    const paneMetrics = this.paneMetrics ?? this.getPaneScrollMetrics();
+    const pane = paneMetrics[paneName];
+    const scrollKey = paneName === "sidebar" ? "sidebarY" : "contentY";
+    return {
+      x: position.x + this.scroll.x - pane.x,
+      y: position.y - pane.y + this.scroll[scrollKey],
+    };
+  }
+
+  positionForHitBox(position, hitBox) {
+    if (hitBox.scope === "sidebar") {
+      return this.getPanePosition(position, "sidebar");
+    }
+    if (hitBox.scope === "content") {
+      return this.getPanePosition(position, "content");
+    }
+    return {
+      x: position.x + this.scroll.x,
+      y: position.y,
+    };
+  }
+
+  isInsideHitBoxScope(position, hitBox) {
+    if (hitBox.scope === "sidebar") {
+      return isInside(position, this.getPaneScreenBounds("sidebar"));
+    }
+    if (hitBox.scope === "content") {
+      return isInside(position, this.getPaneScreenBounds("content"));
+    }
+    return true;
+  }
+
+  getPaneScreenBounds(paneName, paneMetrics = this.paneMetrics ?? this.getPaneScrollMetrics()) {
+    const pane = paneMetrics[paneName];
+    return {
+      x: pane.x - this.scroll.x,
+      y: pane.y,
+      width: pane.viewportWidth,
+      height: pane.viewportHeight,
+    };
+  }
+
+  syncPaneScrollbarHitBox(hitBox, paneName, paneMetrics = this.paneMetrics ?? this.getPaneScrollMetrics()) {
+    if (hitBox === null || hitBox === undefined) {
+      return;
+    }
+    const bounds = this.getPaneScreenBounds(paneName, paneMetrics);
+    hitBox.x = bounds.x + hitBox.localX;
+    hitBox.y = bounds.y + hitBox.localY;
+  }
+
+  syncPaneScrollbarHitBoxes(paneMetrics = this.paneMetrics ?? this.getPaneScrollMetrics()) {
+    for (const hitBox of this.viewportHitBoxes) {
+      if (hitBox.paneName !== undefined) {
+        this.syncPaneScrollbarHitBox(hitBox, hitBox.paneName, paneMetrics);
+      }
+    }
   }
 
   async drawTabs(x, y, availableWidth) {
     const tabs = this.getTabItems();
-    const gap = 10;
-    const tabWidth = Math.max(120, (availableWidth - gap * (tabs.length - 1)) / tabs.length);
+    const tabWidth = availableWidth - 48;
+    const tabHeight = 48;
+    const gap = 8;
 
     for (const [index, tab] of tabs.entries()) {
-      const tabX = x + index * (tabWidth + gap);
+      const tabX = x + 24;
+      const tabY = y + index * (tabHeight + gap);
       const active = tab.id === this.activeTab;
-      const visuals = await this.createRoundedVisuals(tabWidth, 38, {
+      const visuals = await this.createRoundedVisuals(tabWidth, tabHeight, {
         normal: this.colors.tab,
         active: this.colors.tabActive,
       });
       const background = await this.roundedRectangle(
         tabX,
-        y,
+        tabY,
         tabWidth,
-        38,
+        tabHeight,
         visuals[active ? "active" : "normal"],
         true,
       );
       const label = await this.text(
-        centeredTextX(tabX, tabWidth, tab.label, 15),
-        y + 11,
+        tabX + 16,
+        tabY + 13,
         tab.label,
         tabLabelStyle(active, this.colors),
       );
-      this.tabViews.set(tab.id, { background, label, visuals });
+      this.tabViews.set(tab.id, { background, label, visuals, active });
       this.registerHitBox(
         {
           x: tabX,
-          y,
+          y: tabY,
           width: tabWidth,
-          height: 38,
+          height: tabHeight,
           activate: async () => {
             await this.switchTab(tab.id);
           },
         },
-        "base",
+        "sidebar",
       );
     }
   }
@@ -1238,10 +1596,14 @@ export class ForegitApp {
     }
 
     const active = tabId === this.activeTab;
+    if (view.active === active) {
+      return;
+    }
     await this.updateNode(view.background, {
       visual: view.visuals[active ? "active" : "normal"],
     });
     await this.updateNode(view.label, { textStyle: tabLabelStyle(active, this.colors) });
+    view.active = active;
   }
 
   async drawActiveContent(x, y, width) {
@@ -1258,18 +1620,39 @@ export class ForegitApp {
     }
   }
 
-  async rebuildContent() {
+  async rebuildContent({ replaceViewport = false } = {}) {
     const selectedMenuId = this.openSelectId;
     await this.removeMenuRoot();
-    await this.removeContentRoot();
-    this.contentRoot = await this.createChildRoot(0);
+    const metrics = this.getScrollMetrics();
+    const paneMetrics = this.getPaneScrollMetrics(this.layout);
+
+    if (replaceViewport) {
+      await this.removeContentViewport();
+    } else {
+      await this.removeContentRoot();
+    }
+
+    this.paneMetrics = paneMetrics;
+    this.clampScroll(metrics, this.paneMetrics);
+
+    if (replaceViewport) {
+      this.contentViewportRoot = await this.createPaneViewport("content", 0);
+    }
+
+    this.contentRoot = await this.createPaneContentRoot("content");
     await this.withDrawRoot(this.contentRoot, async () => {
       await this.drawActiveContent(
-        this.layout.contentX,
-        this.layout.contentY,
-        this.layout.contentWidth,
+        0,
+        0,
+        this.paneMetrics.content.documentWidth,
       );
     });
+
+    if (replaceViewport) {
+      await this.drawPaneScrollbar("content", this.contentViewportRoot);
+    } else {
+      await this.updateScrollPosition(metrics, this.paneMetrics, new Set(["content"]));
+    }
 
     if (selectedMenuId !== null && this.selectLayouts.some((layout) => layout.item.id === selectedMenuId)) {
       this.openSelectId = selectedMenuId;
@@ -1282,6 +1665,24 @@ export class ForegitApp {
   async removeContentRoot() {
     await this.removeNode(this.contentRoot);
     this.contentRoot = null;
+    this.clearContentState();
+  }
+
+  async removeContentViewport() {
+    await this.removeNode(this.contentViewportRoot);
+    this.contentViewportRoot = null;
+    this.contentRoot = null;
+    this.clearContentState();
+    this.viewportHitBoxes = this.viewportHitBoxes.filter((hitBox) => hitBox.paneName !== "content");
+    this.scrollViews.contentThumb = null;
+    this.scrollViews.contentThumbHitBox = null;
+
+    if (this.scrollDrag?.axis === "content") {
+      this.scrollDrag = null;
+    }
+  }
+
+  clearContentState() {
     this.removeTrackedHitBoxes(this.contentHitBoxes);
     this.contentHitBoxes = [];
     this.selectLayouts = [];
@@ -1289,12 +1690,15 @@ export class ForegitApp {
     this.buttonViews.clear();
     this.buttonHitBoxes = [];
     this.pressedButtonId = null;
-    this.previewNode = null;
+    this.previewView = null;
     this.accountStateView = null;
+    this.toolStateViews.clear();
   }
 
   async drawRepository(x, y, width) {
     await this.drawWorkflowForm(x, y, width, {
+      title: this.t("tab.repository"),
+      section: this.t("section.repositorySetup"),
       intro: this.t("repository.intro"),
       preview: this.workflowPreview("repository"),
     });
@@ -1302,44 +1706,61 @@ export class ForegitApp {
 
   async drawPublish(x, y, width) {
     await this.drawWorkflowForm(x, y, width, {
+      title: this.t("tab.publish"),
+      section: this.t("section.publishSetup"),
       intro: this.t("publish.intro"),
       preview: this.workflowPreview("publish"),
     });
   }
 
-  async drawWorkflowForm(x, y, width, { intro, preview }) {
-    await this.text(x, y, intro, {
-      size: 16,
-      color: this.colors.muted,
-    });
-
+  async drawWorkflowForm(x, y, width, { title, section, intro, preview }) {
+    const cardY = await this.drawPageHeader(x, y, width, title, intro);
     const items = this.getFocusItems();
     const fields = items.filter((item) => item.kind !== "action");
+    const actions = items.filter((item) => item.kind === "action");
+    const innerX = x + 24;
+    const innerWidth = width - 48;
+    const fieldY = cardY + 56;
+    const actionY = fieldY + fields.length * FIELD_ROW_HEIGHT + 4;
+    const actionRows = Math.max(1, Math.ceil(actions.length / 2));
+    const cardHeight = actionY - cardY + actionRows * ACTION_ROW_HEIGHT + 22;
+
+    await this.drawCard(x, cardY, width, cardHeight);
+    await this.text(innerX, cardY + 20, section, {
+      size: SECTION_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.text,
+    });
     for (const [index, field] of fields.entries()) {
-      await this.drawField(field, x, y + 36 + index * 57, width);
+      await this.drawField(field, innerX, fieldY + index * FIELD_ROW_HEIGHT, innerWidth);
     }
 
-    const actions = items.filter((item) => item.kind === "action");
-    const actionY = y + 36 + fields.length * 57 + 2;
     const gap = 16;
     const actionWidth = actions.length > 1
-      ? (width - gap) / 2
-      : clamp(Math.round(width * 0.36), 250, 340);
+      ? (innerWidth - gap) / 2
+      : clamp(Math.round(innerWidth * 0.42), 260, 360);
     for (const [index, action] of actions.entries()) {
-      const actionX = actions.length > 1 ? x + index * (actionWidth + gap) : x;
-      await this.drawButton(action, actionX, actionY, actionWidth, 42);
+      const actionX = actions.length > 1 ? innerX + (index % 2) * (actionWidth + gap) : innerX;
+      const row = Math.floor(index / 2);
+      await this.drawButton(action, actionX, actionY + row * ACTION_ROW_HEIGHT, actionWidth, ACTION_BUTTON_HEIGHT);
     }
 
-    const previewX = actions.length > 1 ? x : x + actionWidth + 24;
-    const previewY = actions.length > 1 ? actionY + 56 : actionY + 13;
-    const previewWidth = actions.length > 1 ? width : width - actionWidth - 24;
-    this.previewMaximumLength = Math.max(24, Math.floor(previewWidth / 8));
-    this.previewNode = await this.text(
-      previewX,
-      previewY,
-      truncate(preview, this.previewMaximumLength),
-      { size: 13, color: this.colors.muted },
+    const previewY = cardY + cardHeight + 18;
+    await this.drawCard(x, previewY, width, 70, { muted: true });
+    await this.text(innerX, previewY + 12, this.t("section.plan"), {
+      size: LABEL_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.muted,
+    });
+    this.previewMaximumLength = charactersForWidth(innerWidth, BODY_TEXT_SIZE, 24);
+    const previewText = truncate(preview, this.previewMaximumLength);
+    const previewNode = await this.text(
+      innerX,
+      previewY + 36,
+      previewText,
+      { size: BODY_TEXT_SIZE, color: this.colors.muted },
     );
+    this.previewView = { node: previewNode, text: previewText };
   }
 
   workflowPreview(tab) {
@@ -1355,116 +1776,246 @@ export class ForegitApp {
   }
 
   async drawLicense(x, y, width) {
-    await this.text(x, y, this.t("license.intro"), {
-      size: 16,
-      color: this.colors.muted,
-    });
-
+    const cardY = await this.drawPageHeader(x, y, width, this.t("tab.license"), this.t("license.intro"));
     const fields = this.getFocusItems().filter((item) => item.kind !== "action");
+    const innerX = x + 24;
+    const innerWidth = width - 48;
+    const fieldY = cardY + 56;
+    const actionY = fieldY + fields.length * FIELD_ROW_HEIGHT + 4;
+    const cardHeight = actionY - cardY + ACTION_ROW_HEIGHT + 22;
+    await this.drawCard(x, cardY, width, cardHeight);
+    await this.text(innerX, cardY + 20, this.t("section.license"), {
+      size: SECTION_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.text,
+    });
     for (const [index, field] of fields.entries()) {
-      await this.drawField(field, x, y + 36 + index * 57, width);
+      await this.drawField(field, innerX, fieldY + index * FIELD_ROW_HEIGHT, innerWidth);
     }
 
     const action = this.getFocusItems().find((item) => item.id === "license.generate");
-    const actionY = y + 36 + fields.length * 57 + 2;
-    const actionWidth = clamp(Math.round(width * 0.36), 250, 330);
-    await this.drawButton(action, x, actionY, actionWidth, 42);
-    await this.text(x + actionWidth + 20, actionY + 13, this.t("license.available"), {
-      size: 13,
+    const actionWidth = clamp(Math.round(innerWidth * 0.42), 260, 360);
+    await this.drawButton(action, innerX, actionY, actionWidth, ACTION_BUTTON_HEIGHT);
+    await this.text(innerX + actionWidth + 18, actionY + 13, this.t("license.available"), {
+      size: BODY_TEXT_SIZE,
       color: this.colors.muted,
     });
   }
 
   async drawAccounts(x, y, width) {
-    await this.text(x, y, this.t("account.intro"), {
-      size: 15,
-      color: this.colors.muted,
-    });
-    await this.text(x, y + 28, this.t("account.privacy"), {
-      size: 15,
+    const headerY = await this.drawPageHeader(x, y, width, this.t("tab.accounts"), this.t("account.intro"));
+    const innerX = x + 24;
+    const innerWidth = width - 48;
+    await this.drawCard(x, headerY, width, 66, { muted: true });
+    await this.rectangle(x, headerY, 4, 66, this.colors.warning, false);
+    await this.text(innerX, headerY + 18, truncate(this.t("account.privacy"), charactersForWidth(innerWidth, BODY_TEXT_SIZE, 24)), {
+      size: BODY_TEXT_SIZE,
       color: this.colors.warning,
     });
 
     const presentation = this.getAccountStatePresentation();
-    const maximumLength = Math.max(28, Math.floor(width / 8));
-    const state = await this.text(x, y + 52, truncate(presentation.message, maximumLength), {
+    const stateY = headerY + 80;
+    const maximumLength = charactersForWidth(innerWidth, BODY_TEXT_SIZE, 24);
+    await this.drawCard(x, stateY, width, 70);
+    await this.text(innerX, stateY + 12, this.t("section.connection"), {
+      size: LABEL_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.muted,
+    });
+    const state = await this.text(innerX, stateY + 34, truncate(presentation.message, maximumLength), {
       ...accountStateTextStyle(presentation.tone, this.colors),
     });
-    this.accountStateView = { node: state, maximumLength };
+    this.accountStateView = {
+      node: state,
+      maximumLength,
+      text: truncate(presentation.message, maximumLength),
+      tone: presentation.tone,
+    };
 
     const items = this.getFocusItems();
     const fields = items.filter((item) => item.kind !== "action");
+    const cardY = stateY + 84;
+    const fieldY = cardY + 56;
+    const actions = items.filter((item) => item.kind === "action");
+    const actionRows = Math.max(1, Math.ceil(actions.length / 2));
+    const actionY = fieldY + fields.length * FIELD_ROW_HEIGHT + 4;
+    const commandHeight = this.accounts.provider === "github" || this.accounts.provider === "gitlab" ? 30 : 0;
+    const cardHeight = actionY - cardY + actionRows * ACTION_ROW_HEIGHT + 22 + commandHeight;
+    await this.drawCard(x, cardY, width, cardHeight);
+    await this.text(innerX, cardY + 20, this.t("section.connection"), {
+      size: SECTION_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.text,
+    });
     for (const [index, field] of fields.entries()) {
-      await this.drawField(field, x, y + 82 + index * 57, width);
+      await this.drawField(field, innerX, fieldY + index * FIELD_ROW_HEIGHT, innerWidth);
     }
 
-    const actions = items.filter((item) => item.kind === "action");
-    const actionY = y + 82 + fields.length * 57 + 4;
     const gap = 16;
     const actionColumns = actions.length > 1 ? 2 : 1;
-    const actionWidth = actionColumns === 2 ? (width - gap) / 2 : clamp(Math.round(width * 0.36), 250, 340);
+    const actionWidth = actionColumns === 2 ? (innerWidth - gap) / 2 : clamp(Math.round(innerWidth * 0.42), 260, 360);
     for (const [index, action] of actions.entries()) {
-      const actionX = actionColumns === 2 ? x + (index % actionColumns) * (actionWidth + gap) : x;
+      const actionX = actionColumns === 2 ? innerX + (index % actionColumns) * (actionWidth + gap) : innerX;
       const row = Math.floor(index / actionColumns);
-      await this.drawButton(action, actionX, actionY + row * 58, actionWidth, 46);
+      await this.drawButton(action, actionX, actionY + row * ACTION_ROW_HEIGHT, actionWidth, ACTION_BUTTON_HEIGHT);
     }
 
     if (this.accounts.provider === "github" || this.accounts.provider === "gitlab") {
       const login = buildSshLoginCommand(this.accounts.provider, (key, values) => this.t(key, values));
       const actionRows = Math.ceil(actions.length / actionColumns);
-      const commandMaximumLength = Math.max(28, Math.floor(width / 8));
-      await this.text(x, actionY + actionRows * 58 + 10, truncate(formatCommand(login.command, login.args), commandMaximumLength), {
-        size: 14,
+      const commandMaximumLength = charactersForWidth(innerWidth, LABEL_TEXT_SIZE, 24);
+      await this.text(innerX, actionY + actionRows * ACTION_ROW_HEIGHT + 6, truncate(formatCommand(login.command, login.args), commandMaximumLength), {
+        size: LABEL_TEXT_SIZE,
         color: this.colors.muted,
       });
     }
   }
 
   async drawSettings(x, y, width) {
-    await this.text(x, y, this.t("settings.intro"), {
-      size: 16,
+    const cardY = await this.drawPageHeader(x, y, width, this.t("tab.settings"), this.t("settings.intro"));
+    const items = this.getFocusItems();
+    const fields = items.filter((item) => item.kind !== "action");
+    const actions = items.filter((item) => item.kind === "action");
+    const innerX = x + 24;
+    const innerWidth = width - 48;
+    const preferencesHeight = fields.length * FIELD_ROW_HEIGHT + 68;
+    await this.drawCard(x, cardY, width, preferencesHeight);
+    await this.text(innerX, cardY + 20, this.t("section.preferences"), {
+      size: SECTION_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.text,
+    });
+    for (const [index, field] of fields.entries()) {
+      await this.drawField(field, innerX, cardY + 56 + index * FIELD_ROW_HEIGHT, innerWidth);
+    }
+
+    const toolingY = cardY + preferencesHeight + 18;
+    const rowHeight = 78;
+    const toolingHeight = 88 + actions.length * rowHeight;
+    const actionWidth = clamp(Math.round(innerWidth * 0.3), 180, 240);
+    const actionX = innerX + innerWidth - actionWidth;
+    const textWidth = actionX - innerX - 14;
+    const descriptionMaximumLength = charactersForWidth(textWidth, LABEL_TEXT_SIZE, 16);
+    const stateMaximumLength = charactersForWidth(textWidth, LABEL_TEXT_SIZE, 12);
+
+    await this.drawCard(x, toolingY, width, toolingHeight, { muted: true });
+    await this.text(innerX, toolingY + 16, this.t("section.localTools"), {
+      size: SECTION_TEXT_SIZE,
+      weight: "bold",
+      color: this.colors.text,
+    });
+    await this.text(innerX, toolingY + 42, truncate(this.t("settings.toolsIntro"), charactersForWidth(innerWidth, LABEL_TEXT_SIZE, 24)), {
+      size: LABEL_TEXT_SIZE,
       color: this.colors.muted,
     });
 
-    const fields = this.getFocusItems();
-    for (const [index, field] of fields.entries()) {
-      await this.drawField(field, x, y + 40 + index * 57, width);
+    for (const [index, action] of actions.entries()) {
+      const tool = this.getToolCheck(action.toolId);
+      const rowY = toolingY + 78 + index * rowHeight;
+      const presentation = this.getToolStatePresentation(action.toolId);
+      const stateText = truncate(presentation.message, stateMaximumLength);
+
+      if (index > 0) {
+        await this.rectangle(innerX, rowY - 8, innerWidth, 1, this.colors.border, false);
+      }
+      await this.text(innerX, rowY, tool.label, {
+        size: BODY_TEXT_SIZE,
+        weight: "bold",
+        color: this.colors.text,
+      });
+      await this.text(innerX, rowY + 23, truncate(tool.description, descriptionMaximumLength), {
+        size: LABEL_TEXT_SIZE,
+        color: this.colors.muted,
+      });
+      const state = await this.text(innerX, rowY + 46, stateText, toolStateTextStyle(presentation.tone, this.colors));
+      this.toolStateViews.set(action.toolId, {
+        node: state,
+        maximumLength: stateMaximumLength,
+        text: stateText,
+        tone: presentation.tone,
+      });
+      await this.drawButton(action, actionX, rowY + 15, actionWidth, ACTION_BUTTON_HEIGHT);
     }
   }
 
+  async drawPageHeader(x, y, width, title, intro) {
+    await this.text(x, y, title, {
+      size: PAGE_TITLE_SIZE,
+      weight: "bold",
+      color: this.colors.text,
+    });
+    await this.text(x, y + 42, truncate(intro, charactersForWidth(width, BODY_TEXT_SIZE, 24)), {
+      size: BODY_TEXT_SIZE,
+      color: this.colors.muted,
+    });
+    return y + PAGE_HEADER_HEIGHT;
+  }
+
+  async drawCard(x, y, width, height, { muted = false, color = null } = {}) {
+    const border = await this.roundedVisual(width, height, this.colors.border);
+    await this.roundedRectangle(x, y, width, height, border, false);
+    const fillColor = color ?? (muted ? this.colors.cardMuted : this.colors.card);
+    const fill = await this.roundedVisual(width - 2, height - 2, fillColor);
+    await this.roundedRectangle(x + 1, y + 1, width - 2, height - 2, fill, false);
+  }
+
   async drawField(item, x, y, width) {
-    const rawDisplayValue = item.kind === "select" ? item.getLabel() : item.get();
-    const displayValue = item.sensitive ? maskFieldValue(rawDisplayValue) : rawDisplayValue;
-    const value = displayValue.length === 0 ? item.placeholder : displayValue;
-    const fieldY = y + 20;
-    const fieldHeight = 34;
-    const maximumLength = Math.max(16, Math.floor((width - 50) / 8));
-    await this.text(x, y, item.label, { size: 14, color: this.colors.muted });
-    const background = await this.rectangle(
+    const fieldY = y + FIELD_TOP_OFFSET;
+    const fieldHeight = FIELD_HEIGHT;
+    const maximumLength = charactersForWidth(width - 68, CONTROL_TEXT_SIZE, 12);
+    const visualState = this.getFieldVisualState(item, item.id, maximumLength);
+    await this.text(x, y, item.label, { size: LABEL_TEXT_SIZE, weight: "bold", color: this.colors.muted });
+    const frameVisuals = await this.createRoundedVisuals(width, fieldHeight, {
+      normal: this.colors.fieldBorder,
+      focused: this.colors.fieldFocusBorder,
+    });
+    const fillVisuals = await this.createRoundedVisuals(width - 2, fieldHeight - 2, {
+      normal: this.colors.field,
+      focused: this.colors.fieldFocused,
+    });
+    const background = await this.roundedRectangle(
       x,
       fieldY,
       width,
       fieldHeight,
-      this.focusId === item.id ? this.colors.fieldFocused : this.colors.field,
+      frameVisuals[visualState.frame],
       true,
     );
+    const fill = await this.roundedRectangle(
+      x + 1,
+      fieldY + 1,
+      width - 2,
+      fieldHeight - 2,
+      fillVisuals[visualState.fill],
+      false,
+    );
     const valueNode = await this.text(
-      x + 12,
-      y + 29,
-      truncate(value, maximumLength),
-      fieldValueStyle(displayValue.length === 0, this.colors),
+      x + 14,
+      y + 32,
+      visualState.value,
+      fieldValueStyle(visualState.placeholder, this.colors),
     );
     let arrow = null;
 
     if (item.kind === "select") {
-      arrow = await this.text(x + width - 30, y + 29, this.openSelectId === item.id ? "▴" : "▾", {
-        size: 16,
+      arrow = await this.text(x + width - 34, y + 32, visualState.arrow, {
+        size: SELECT_ARROW_SIZE,
         color: this.colors.text,
       });
       this.selectLayouts.push({ item, x, y: fieldY, width, height: fieldHeight });
     }
 
-    this.fieldViews.set(item.id, { item, background, value: valueNode, arrow, maximumLength });
+    this.fieldViews.set(item.id, {
+      item,
+      background,
+      fill,
+      value: valueNode,
+      arrow,
+      maximumLength,
+      visualState,
+      frameVisuals,
+      fillVisuals,
+    });
     this.registerHitBox(
       {
         x,
@@ -1490,48 +2041,76 @@ export class ForegitApp {
       return;
     }
 
-    const rawDisplayValue = view.item.kind === "select" ? view.item.getLabel() : view.item.get();
-    const displayValue = view.item.sensitive ? maskFieldValue(rawDisplayValue) : rawDisplayValue;
-    const value = displayValue.length === 0 ? view.item.placeholder : displayValue;
-    await this.updateNode(view.background, {
-      visual: {
-        kind: "rectangle",
-        color: this.focusId === fieldId ? this.colors.fieldFocused : this.colors.field,
-      },
-    });
-    await this.updateNode(view.value, {
-      text: truncate(value, view.maximumLength),
-      textStyle: fieldValueStyle(displayValue.length === 0, this.colors),
-    });
-
-    if (view.arrow !== null) {
-      await this.updateNode(view.arrow, {
-        text: this.openSelectId === fieldId ? "▴" : "▾",
-        textStyle: { size: 16, color: this.colors.text },
+    const next = this.getFieldVisualState(view.item, fieldId, view.maximumLength);
+    if (view.visualState.frame !== next.frame) {
+      await this.updateNode(view.background, {
+        visual: view.frameVisuals[next.frame],
       });
     }
+    if (view.visualState.fill !== next.fill) {
+      await this.updateNode(view.fill, {
+        visual: view.fillVisuals[next.fill],
+      });
+    }
+    const valueChanges = {};
+    if (view.visualState.value !== next.value) {
+      valueChanges.text = next.value;
+    }
+    if (view.visualState.placeholder !== next.placeholder) {
+      valueChanges.textStyle = fieldValueStyle(next.placeholder, this.colors);
+    }
+    if (Object.keys(valueChanges).length > 0) {
+      await this.updateNode(view.value, valueChanges);
+    }
+
+    if (view.arrow !== null && view.visualState.arrow !== next.arrow) {
+      await this.updateNode(view.arrow, { text: next.arrow });
+    }
+
+    view.visualState = next;
+  }
+
+  getFieldVisualState(item, fieldId, maximumLength) {
+    const rawDisplayValue = item.kind === "select" ? item.getLabel() : item.get();
+    const displayValue = item.sensitive ? maskFieldValue(rawDisplayValue) : rawDisplayValue;
+    const placeholder = displayValue.length === 0;
+    const focused = this.focusId === fieldId;
+    return {
+      frame: focused ? "focused" : "normal",
+      fill: focused ? "focused" : "normal",
+      value: truncate(placeholder ? item.placeholder : displayValue, maximumLength),
+      placeholder,
+      arrow: item.kind === "select" ? (this.openSelectId === fieldId ? "▴" : "▾") : null,
+    };
   }
 
   async drawButton(item, x, y, width, height) {
+    const secondary = item.variant === "secondary";
     const visuals = await this.createRoundedVisuals(width, height, {
-      normal: this.colors.button,
-      focused: this.colors.buttonFocused,
-      pressed: this.colors.buttonPressed,
+      normal: secondary ? this.colors.buttonSecondary : this.colors.button,
+      focused: secondary ? this.colors.buttonSecondaryFocused : this.colors.buttonFocused,
+      pressed: secondary ? this.colors.buttonSecondaryPressed : this.colors.buttonPressed,
     });
+    const visualState = this.getButtonVisualState(item.id);
     const background = await this.roundedRectangle(
       x,
       y,
       width,
       height,
-      visuals[this.getButtonVisualState(item.id)],
+      visuals[visualState],
       true,
     );
-    await this.text(centeredTextX(x, width, item.label, 15), y + Math.max(11, Math.round((height - 16) / 2)), item.label, {
-      size: 15,
+    await this.text(
+      centeredTextX(x, width, item.label, BUTTON_TEXT_SIZE),
+      y + Math.max(12, Math.round((height - BUTTON_TEXT_SIZE) / 2)),
+      item.label,
+      {
+        size: BUTTON_TEXT_SIZE,
       weight: "bold",
-      color: this.colors.text,
-    });
-    this.buttonViews.set(item.id, { background, visuals });
+      color: secondary ? this.colors.text : this.colors.buttonText,
+      },
+    );
+    this.buttonViews.set(item.id, { background, visuals, visualState });
     const hitBox = {
       x,
       y,
@@ -1554,9 +2133,12 @@ export class ForegitApp {
       return;
     }
 
-    await this.updateNode(view.background, {
-      visual: view.visuals[this.getButtonVisualState(buttonId)],
-    });
+    const visualState = this.getButtonVisualState(buttonId);
+    if (view.visualState === visualState) {
+      return;
+    }
+    await this.updateNode(view.background, { visual: view.visuals[visualState] });
+    view.visualState = visualState;
   }
 
   getButtonVisualState(buttonId) {
@@ -1583,12 +2165,12 @@ export class ForegitApp {
     await this.drawOpenSelectMenu();
   }
 
-  async closeSelectMenu() {
+  async closeSelectMenu({ refreshField = true } = {}) {
     const previousSelectId = this.openSelectId;
     this.openSelectId = null;
     await this.removeMenuRoot();
 
-    if (previousSelectId !== null) {
+    if (refreshField && previousSelectId !== null) {
       await this.updateFieldVisual(previousSelectId);
     }
   }
@@ -1603,69 +2185,75 @@ export class ForegitApp {
   }
 
   async drawOpenSelectMenu() {
-    if (this.openSelectId === null || this.root === null) {
+    if (this.openSelectId === null || this.contentRoot === null || this.paneMetrics === null) {
       return;
     }
 
-    const layout = this.selectLayouts.find((candidate) => candidate.item.id === this.openSelectId);
-    if (layout === undefined) {
+    const selection = this.selectLayouts.find((candidate) => candidate.item.id === this.openSelectId);
+    if (selection === undefined) {
       this.openSelectId = null;
       return;
     }
 
     await this.removeMenuRoot();
-    this.menuRoot = await this.createChildRoot(100);
+    const pane = this.paneMetrics.content;
+    this.menuRoot = await this.createChildRoot(100, this.contentRoot, {
+      x: 0,
+      y: 0,
+      width: pane.documentWidth,
+      height: pane.documentHeight,
+    });
 
-    const optionHeight = 34;
-    const menuHeight = layout.item.options.length * optionHeight + 8;
-    const belowY = layout.y + layout.height + 4;
-    const appHeight = (this.layout ?? this.getLayout()).appHeight;
-    const menuY = belowY + menuHeight <= appHeight - 12
+    const optionHeight = 44;
+    const menuHeight = selection.item.options.length * optionHeight + 8;
+    const belowY = selection.y + selection.height + 4;
+    const visibleBottom = this.scroll.contentY + pane.viewportHeight;
+    const menuY = belowY + menuHeight <= visibleBottom
       ? belowY
-      : Math.max(12, layout.y - menuHeight - 4);
+      : Math.max(this.scroll.contentY, selection.y - menuHeight - 4);
 
     await this.withDrawRoot(this.menuRoot, async () => {
-      await this.rectangle(layout.x, menuY, layout.width, menuHeight, this.colors.menu, true);
-      for (const [index, option] of layout.item.options.entries()) {
+      await this.drawCard(selection.x, menuY, selection.width, menuHeight, { color: this.colors.menu });
+      for (const [index, option] of selection.item.options.entries()) {
         const optionY = menuY + 4 + index * optionHeight;
         await this.rectangle(
-          layout.x + 4,
+          selection.x + 4,
           optionY,
-          layout.width - 8,
+          selection.width - 8,
           optionHeight - 2,
-          option.id === layout.item.get() ? this.colors.menuOptionSelected : this.colors.menuOption,
+          option.id === selection.item.get() ? this.colors.menuOptionSelected : this.colors.menuOption,
           true,
         );
-        await this.text(layout.x + 14, optionY + 8, option.label, {
-          size: 15,
+        await this.text(selection.x + 16, optionY + 12, option.label, {
+          size: CONTROL_TEXT_SIZE,
           color: this.colors.text,
         });
       }
     });
 
     this.registerMenuHitBox({
-      x: layout.x,
+      x: selection.x,
       y: menuY,
-      width: layout.width,
+      width: selection.width,
       height: menuHeight,
       activate: async () => undefined,
     });
 
-    for (const [index, option] of layout.item.options.entries()) {
+    for (const [index, option] of selection.item.options.entries()) {
       const optionY = menuY + 4 + index * optionHeight;
       this.registerMenuHitBox({
-        x: layout.x + 4,
+        x: selection.x + 4,
         y: optionY,
-        width: layout.width - 8,
+        width: selection.width - 8,
         height: optionHeight - 2,
         activate: async () => {
-          layout.item.set(option.id);
-          if (await layout.item.onChange?.()) {
+          selection.item.set(option.id);
+          if (await selection.item.onChange?.(selection.item)) {
             return;
           }
-          await this.setFocus(layout.item.id);
+          await this.setFocus(selection.item.id);
           await this.closeSelectMenu();
-          await this.updateRepositoryPreview();
+          await this.refreshSelectDependents(selection.item.id);
         },
       });
     }
@@ -1678,20 +2266,93 @@ export class ForegitApp {
     this.menuHitBoxes = [];
   }
 
+  async drawPaneScrollbar(paneName, viewportRoot) {
+    const pane = this.paneMetrics[paneName];
+    if (!pane.showVertical) {
+      return;
+    }
+
+    const scrollKey = paneName === "sidebar" ? "sidebarY" : "contentY";
+    const thumbKey = paneName === "sidebar" ? "sidebarThumb" : "contentThumb";
+    const thumbHitBoxKey = paneName === "sidebar" ? "sidebarThumbHitBox" : "contentThumbHitBox";
+    const trackX = pane.documentWidth;
+    const thumbHeight = scrollbarThumbLength(pane.viewportHeight, pane.documentHeight);
+    const thumbY = scrollbarThumbOffset(this.scroll[scrollKey], pane.maxY, pane.viewportHeight, thumbHeight);
+
+    await this.withDrawRoot(viewportRoot, async () => {
+      await this.rectangle(trackX, 0, SCROLLBAR_SIZE, pane.viewportHeight, this.colors.scrollTrack, true);
+      this.scrollViews[thumbKey] = await this.rectangle(
+        trackX + 2,
+        thumbY,
+        SCROLLBAR_SIZE - 4,
+        thumbHeight,
+        this.colors.scrollThumb,
+        true,
+      );
+    });
+
+    const trackHitBox = {
+      paneName,
+      localX: trackX,
+      localY: 0,
+      x: 0,
+      y: 0,
+      width: SCROLLBAR_SIZE,
+      height: pane.viewportHeight,
+      activate: async (position) => {
+        const currentMetrics = this.getScrollMetrics();
+        const currentPaneMetrics = this.getPaneScrollMetrics(this.layout ?? this.getLayout(currentMetrics));
+        const currentPane = currentPaneMetrics[paneName];
+        const bounds = this.getPaneScreenBounds(paneName, currentPaneMetrics);
+        await this.setScrollPosition(
+          {
+            ...this.scroll,
+            [scrollKey]: scrollbarProgress(
+              position.y - bounds.y,
+              currentPane.viewportHeight,
+              scrollbarThumbLength(currentPane.viewportHeight, currentPane.documentHeight),
+            ) * currentPane.maxY,
+          },
+          currentMetrics,
+          currentPaneMetrics,
+          new Set([paneName]),
+        );
+      },
+    };
+    const thumbHitBox = {
+      paneName,
+      localX: trackX + 2,
+      localY: thumbY,
+      x: 0,
+      y: 0,
+      width: SCROLLBAR_SIZE - 4,
+      height: thumbHeight,
+      activate: async (position) => {
+        const currentHitBox = this.scrollViews[thumbHitBoxKey];
+        await this.startScrollbarDrag(
+          paneName,
+          position,
+          currentHitBox?.y ?? thumbY,
+          currentHitBox?.height ?? thumbHeight,
+        );
+      },
+    };
+    this.scrollViews[thumbHitBoxKey] = thumbHitBox;
+    this.syncPaneScrollbarHitBox(trackHitBox, paneName);
+    this.syncPaneScrollbarHitBox(thumbHitBox, paneName);
+    this.viewportHitBoxes.push(trackHitBox, thumbHitBox);
+  }
+
   async rebuildScrollbars(metrics) {
     await this.removeNode(this.chromeRoot);
     this.chromeRoot = null;
-    this.viewportHitBoxes = [];
-    this.scrollViews = {
-      verticalThumb: null,
-      horizontalThumb: null,
-      verticalThumbHitBox: null,
-      horizontalThumbHitBox: null,
-    };
+    this.viewportHitBoxes = this.viewportHitBoxes.filter((hitBox) => hitBox.paneName !== undefined);
+    this.scrollViews.horizontalThumb = null;
+    this.scrollViews.horizontalThumbHitBox = null;
     this.chromeMetrics = metrics;
     this.scrollDrag = null;
 
-    if (!metrics.showVertical && !metrics.showHorizontal) {
+    if (!metrics.showHorizontal) {
       return;
     }
 
@@ -1710,62 +2371,7 @@ export class ForegitApp {
       { layer: "overlay" },
     );
     this.chromeRoot = chrome.node;
-
-    if (metrics.showVertical) {
-      await this.drawVerticalScrollbar(metrics);
-    }
-    if (metrics.showHorizontal) {
-      await this.drawHorizontalScrollbar(metrics);
-    }
-  }
-
-  async drawVerticalScrollbar(metrics) {
-    const x = metrics.contentViewportWidth;
-    const height = metrics.contentViewportHeight;
-    const thumbHeight = scrollbarThumbLength(height, metrics.appHeight);
-    const thumbY = scrollbarThumbOffset(this.scroll.y, metrics.maxY, height, thumbHeight);
-    await this.chromeRectangle(x, 0, SCROLLBAR_SIZE, height, this.colors.scrollTrack, true);
-    this.scrollViews.verticalThumb = await this.chromeRectangle(
-      x + 2,
-      thumbY,
-      SCROLLBAR_SIZE - 4,
-      thumbHeight,
-      this.colors.scrollThumb,
-      true,
-    );
-    this.viewportHitBoxes.push({
-      x,
-      y: 0,
-      width: SCROLLBAR_SIZE,
-      height,
-      activate: async (position) => {
-        await this.setScrollPosition(
-          {
-            ...this.scroll,
-            y: scrollbarProgress(position.y, height, thumbHeight) * metrics.maxY,
-          },
-          metrics,
-          "vertical",
-        );
-      },
-    });
-    const thumbHitBox = {
-      x: x + 2,
-      y: thumbY,
-      width: SCROLLBAR_SIZE - 4,
-      height: thumbHeight,
-      activate: async (position) => {
-        const currentHitBox = this.scrollViews.verticalThumbHitBox;
-        await this.startScrollbarDrag(
-          "vertical",
-          position,
-          currentHitBox?.y ?? thumbY,
-          currentHitBox?.height ?? thumbHeight,
-        );
-      },
-    };
-    this.scrollViews.verticalThumbHitBox = thumbHitBox;
-    this.viewportHitBoxes.push(thumbHitBox);
+    await this.drawHorizontalScrollbar(metrics);
   }
 
   async drawHorizontalScrollbar(metrics) {
@@ -1788,13 +2394,15 @@ export class ForegitApp {
       width,
       height: SCROLLBAR_SIZE,
       activate: async (position) => {
+        const paneMetrics = this.getPaneScrollMetrics(this.layout ?? this.getLayout(metrics));
         await this.setScrollPosition(
           {
             ...this.scroll,
             x: scrollbarProgress(position.x, width, thumbWidth) * metrics.maxX,
           },
           metrics,
-          "horizontal",
+          paneMetrics,
+          new Set(["horizontal"]),
         );
       },
     });
@@ -1820,7 +2428,7 @@ export class ForegitApp {
   async startScrollbarDrag(axis, position, thumbStart, thumbLength) {
     await this.endScrollDrag();
     this.scrollTarget = { ...this.scroll };
-    const pointerOffset = axis === "vertical" ? position.y : position.x;
+    const pointerOffset = axis === "horizontal" ? position.x : position.y;
     this.scrollDrag = {
       axis,
       grabOffset: clamp(pointerOffset - thumbStart, 0, thumbLength),
@@ -1835,23 +2443,28 @@ export class ForegitApp {
     }
 
     const metrics = this.getScrollMetrics();
-    if (drag.axis === "vertical") {
-      if (!metrics.showVertical) {
+    const paneMetrics = this.getPaneScrollMetrics(this.layout ?? this.getLayout(metrics));
+    if (drag.axis === "sidebar" || drag.axis === "content") {
+      const pane = paneMetrics[drag.axis];
+      if (!pane.showVertical) {
         await this.endScrollDrag();
         return;
       }
 
-      const thumbLength = scrollbarThumbLength(metrics.contentViewportHeight, metrics.appHeight);
+      const scrollKey = drag.axis === "sidebar" ? "sidebarY" : "contentY";
+      const bounds = this.getPaneScreenBounds(drag.axis, paneMetrics);
+      const thumbLength = scrollbarThumbLength(pane.viewportHeight, pane.documentHeight);
       const nextPosition = scrollbarDragProgress(
-        position.y,
+        position.y - bounds.y,
         drag.grabOffset,
-        metrics.contentViewportHeight,
+        pane.viewportHeight,
         thumbLength,
-      ) * metrics.maxY;
+      ) * pane.maxY;
       await this.setScrollPosition(
-        { ...this.scroll, y: nextPosition },
+        { ...this.scroll, [scrollKey]: nextPosition },
         metrics,
-        "vertical",
+        paneMetrics,
+        new Set([drag.axis]),
       );
     } else {
       if (!metrics.showHorizontal) {
@@ -1869,23 +2482,29 @@ export class ForegitApp {
       await this.setScrollPosition(
         { ...this.scroll, x: nextPosition },
         metrics,
-        "horizontal",
+        paneMetrics,
+        new Set(["horizontal"]),
       );
     }
   }
 
-  async setScrollPosition(next, metrics, changedAxis = null) {
+  async setScrollPosition(next, metrics, paneMetrics, changedAxes = null) {
     const position = {
       x: clamp(next.x, 0, metrics.maxX),
-      y: clamp(next.y, 0, metrics.maxY),
+      sidebarY: clamp(next.sidebarY, 0, paneMetrics.sidebar.maxY),
+      contentY: clamp(next.contentY, 0, paneMetrics.content.maxY),
     };
-    if (position.x === this.scroll.x && position.y === this.scroll.y) {
+    if (
+      position.x === this.scroll.x &&
+      position.sidebarY === this.scroll.sidebarY &&
+      position.contentY === this.scroll.contentY
+    ) {
       return;
     }
 
     this.scroll = position;
     this.scrollTarget = { ...position };
-    await this.updateScrollPosition(metrics, changedAxis);
+    await this.updateScrollPosition(metrics, paneMetrics, changedAxes);
   }
 
   async endScrollDrag() {
@@ -1894,18 +2513,29 @@ export class ForegitApp {
     }
 
     const { axis } = this.scrollDrag;
-    if (this.scroll.x !== this.scrollTarget.x || this.scroll.y !== this.scrollTarget.y) {
+    if (
+      this.scroll.x !== this.scrollTarget.x ||
+      this.scroll.sidebarY !== this.scrollTarget.sidebarY ||
+      this.scroll.contentY !== this.scrollTarget.contentY
+    ) {
       this.scroll = { ...this.scrollTarget };
-      await this.updateScrollPosition(this.getScrollMetrics(), axis);
+      const metrics = this.getScrollMetrics();
+      await this.updateScrollPosition(
+        metrics,
+        this.getPaneScrollMetrics(this.layout ?? this.getLayout(metrics)),
+        new Set([axis]),
+      );
     }
     this.scrollDrag = null;
     await this.updateScrollThumbAppearance(axis, false);
   }
 
   async updateScrollThumbAppearance(axis, active) {
-    const node = axis === "vertical"
-      ? this.scrollViews.verticalThumb
-      : this.scrollViews.horizontalThumb;
+    const node = axis === "sidebar"
+      ? this.scrollViews.sidebarThumb
+      : axis === "content"
+        ? this.scrollViews.contentThumb
+        : this.scrollViews.horizontalThumb;
     await this.updateNode(node, {
       visual: {
         kind: "rectangle",
@@ -1914,52 +2544,115 @@ export class ForegitApp {
     });
   }
 
-  async updateScrollPosition(metrics, changedAxis = null) {
-    await this.updateNode(this.root, {
-      properties: {
-        x: scrollTranslation(this.scroll.x),
-        y: scrollTranslation(this.scroll.y),
-      },
-    });
-    await this.updateScrollbarThumbs(metrics, changedAxis);
-  }
-
-  async updateScrollbarThumbs(metrics, changedAxis = null) {
-    if (
-      this.chromeMetrics === null ||
-      this.chromeMetrics.showVertical !== metrics.showVertical ||
-      this.chromeMetrics.showHorizontal !== metrics.showHorizontal ||
-      this.chromeMetrics.contentViewportWidth !== metrics.contentViewportWidth ||
-      this.chromeMetrics.contentViewportHeight !== metrics.contentViewportHeight
-    ) {
+  async updateScrollPosition(metrics, paneMetrics, changedAxes = null) {
+    const updates = this.collectScrollPositionUpdates(metrics, paneMetrics, changedAxes);
+    if (updates.length === 0) {
       return;
     }
 
+    if (this.supportsPresentation()) {
+      this.client.presentScene(updates);
+      return;
+    }
+
+    for (const update of updates) {
+      await this.updateNode(update.node, { properties: update.properties });
+    }
+  }
+
+  collectScrollPositionUpdates(metrics, paneMetrics, changedAxes = null) {
+    const updates = [];
+    const hasChanged = (axis) => changedAxes === null || changedAxes.has(axis);
+
+    if (this.root !== null && hasChanged("horizontal")) {
+      updates.push({
+        node: this.root,
+        properties: {
+          x: scrollTranslation(this.scroll.x),
+        },
+      });
+    }
+
+    if (this.tabsRoot !== null && hasChanged("sidebar")) {
+      updates.push({
+        node: this.tabsRoot,
+        properties: { y: scrollTranslation(this.scroll.sidebarY) },
+      });
+    }
+
+    if (this.contentRoot !== null && hasChanged("content")) {
+      updates.push({
+        node: this.contentRoot,
+        properties: { y: scrollTranslation(this.scroll.contentY) },
+      });
+    }
+
     if (
-      (changedAxis === null || changedAxis === "vertical") &&
-      metrics.showVertical &&
-      this.scrollViews.verticalThumb !== null
+      hasChanged("sidebar") &&
+      paneMetrics.sidebar.showVertical &&
+      this.scrollViews.sidebarThumb !== null
     ) {
-      const thumbHeight = scrollbarThumbLength(metrics.contentViewportHeight, metrics.appHeight);
+      const thumbHeight = scrollbarThumbLength(
+        paneMetrics.sidebar.viewportHeight,
+        paneMetrics.sidebar.documentHeight,
+      );
       const thumbY = scrollbarThumbOffset(
-        this.scroll.y,
-        metrics.maxY,
-        metrics.contentViewportHeight,
+        this.scroll.sidebarY,
+        paneMetrics.sidebar.maxY,
+        paneMetrics.sidebar.viewportHeight,
         thumbHeight,
       );
-      await this.updateNode(this.scrollViews.verticalThumb, {
+      updates.push({
+        node: this.scrollViews.sidebarThumb,
         properties: {
           y: thumbY,
         },
       });
-      if (this.scrollViews.verticalThumbHitBox !== null) {
-        this.scrollViews.verticalThumbHitBox.y = thumbY;
-        this.scrollViews.verticalThumbHitBox.height = thumbHeight;
+      if (this.scrollViews.sidebarThumbHitBox !== null) {
+        this.scrollViews.sidebarThumbHitBox.localY = thumbY;
+        this.scrollViews.sidebarThumbHitBox.height = thumbHeight;
+        this.syncPaneScrollbarHitBox(this.scrollViews.sidebarThumbHitBox, "sidebar", paneMetrics);
       }
     }
 
     if (
-      (changedAxis === null || changedAxis === "horizontal") &&
+      hasChanged("content") &&
+      paneMetrics.content.showVertical &&
+      this.scrollViews.contentThumb !== null
+    ) {
+      const thumbHeight = scrollbarThumbLength(
+        paneMetrics.content.viewportHeight,
+        paneMetrics.content.documentHeight,
+      );
+      const thumbY = scrollbarThumbOffset(
+        this.scroll.contentY,
+        paneMetrics.content.maxY,
+        paneMetrics.content.viewportHeight,
+        thumbHeight,
+      );
+      updates.push({
+        node: this.scrollViews.contentThumb,
+        properties: {
+          y: thumbY,
+        },
+      });
+      if (this.scrollViews.contentThumbHitBox !== null) {
+        this.scrollViews.contentThumbHitBox.localY = thumbY;
+        this.scrollViews.contentThumbHitBox.height = thumbHeight;
+        this.syncPaneScrollbarHitBox(this.scrollViews.contentThumbHitBox, "content", paneMetrics);
+      }
+    }
+
+    if (hasChanged("horizontal")) {
+      this.syncPaneScrollbarHitBoxes(paneMetrics);
+    }
+
+    if (
+      hasChanged("horizontal") &&
+      this.chromeMetrics !== null &&
+      this.chromeMetrics.showHorizontal === metrics.showHorizontal &&
+      this.chromeMetrics.contentViewportWidth === metrics.contentViewportWidth &&
+      this.chromeMetrics.contentViewportHeight === metrics.contentViewportHeight &&
       metrics.showHorizontal &&
       this.scrollViews.horizontalThumb !== null
     ) {
@@ -1970,7 +2663,8 @@ export class ForegitApp {
         metrics.contentViewportWidth,
         thumbWidth,
       );
-      await this.updateNode(this.scrollViews.horizontalThumb, {
+      updates.push({
+        node: this.scrollViews.horizontalThumb,
         properties: {
           x: thumbX,
         },
@@ -1980,22 +2674,45 @@ export class ForegitApp {
         this.scrollViews.horizontalThumbHitBox.width = thumbWidth;
       }
     }
+
+    return updates;
+  }
+
+  supportsPresentation() {
+    return (
+      typeof this.client.presentScene === "function" &&
+      typeof this.client.hasCapability === "function" &&
+      this.client.hasCapability("presentation")
+    );
   }
 
   async drawStatus(x, y, width) {
-    const maximumLength = Math.max(36, Math.floor((width - 28) / 8));
-    await this.rectangle(x, y, width, 70, this.colors.field, false);
-    const message = await this.text(
-      x + 14,
-      y + 12,
-      truncateLines(this.status.message, 2, maximumLength),
-      statusTextStyle(this.status.tone, this.colors),
-    );
-    await this.text(x + 14, y + 48, this.t("keyboard.help"), {
-      size: 12,
+    const maximumLength = charactersForWidth(width - 28, LABEL_TEXT_SIZE, 24);
+    await this.drawCard(x, y, width, STATUS_HEIGHT, { muted: true });
+    const accent = await this.rectangle(x, y, 4, STATUS_HEIGHT, this.colors[this.status.tone] ?? this.colors.muted, false);
+    await this.text(x + 14, y + 10, this.t("section.activity"), {
+      size: CAPTION_TEXT_SIZE,
+      weight: "bold",
       color: this.colors.muted,
     });
-    this.statusView = { message, maximumLength };
+    const text = truncateLines(this.status.message, 2, maximumLength);
+    const message = await this.text(
+      x + 14,
+      y + 32,
+      text,
+      statusTextStyle(this.status.tone, this.colors),
+    );
+    await this.text(x + 14, y + 61, this.t("keyboard.help"), {
+      size: LABEL_TEXT_SIZE,
+      color: this.colors.muted,
+    });
+    this.statusView = {
+      accent,
+      message,
+      maximumLength,
+      text,
+      tone: this.status.tone,
+    };
   }
 
   async refreshStatus() {
@@ -2003,22 +2720,40 @@ export class ForegitApp {
       return;
     }
 
-    await this.updateNode(this.statusView.message, {
-      text: truncateLines(this.status.message, 2, this.statusView.maximumLength),
-      textStyle: statusTextStyle(this.status.tone, this.colors),
-    });
+    const text = truncateLines(this.status.message, 2, this.statusView.maximumLength);
+    const changes = {};
+
+    if (this.statusView.text !== text) {
+      changes.text = text;
+    }
+    if (this.statusView.tone !== this.status.tone) {
+      changes.textStyle = statusTextStyle(this.status.tone, this.colors);
+      await this.updateNode(this.statusView.accent, {
+        visual: { kind: "rectangle", color: this.colors[this.status.tone] ?? this.colors.muted },
+      });
+    }
+    if (Object.keys(changes).length === 0) {
+      return;
+    }
+
+    await this.updateNode(this.statusView.message, changes);
+    this.statusView.text = text;
+    this.statusView.tone = this.status.tone;
   }
 
   async updateRepositoryPreview() {
-    if ((this.activeTab !== "repository" && this.activeTab !== "publish") || this.previewNode === null) {
+    if ((this.activeTab !== "repository" && this.activeTab !== "publish") || this.previewView === null) {
       return;
     }
 
     const tab = this.activeTab;
-    await this.updateNode(this.previewNode, {
-      text: truncate(this.workflowPreview(tab), this.previewMaximumLength),
-      textStyle: { size: 13, color: this.colors.muted },
-    });
+    const text = truncate(this.workflowPreview(tab), this.previewMaximumLength);
+    if (this.previewView.text === text) {
+      return;
+    }
+
+    await this.updateNode(this.previewView.node, { text });
+    this.previewView.text = text;
   }
 
   async createRepository() {
@@ -2195,6 +2930,54 @@ export class ForegitApp {
     this.setStatus(this.t("status.gitUnavailable"), "error");
     await this.refreshStatus();
     return false;
+  }
+
+  async checkTool(toolId) {
+    const tool = this.getToolCheck(toolId);
+    if (tool === undefined) {
+      return;
+    }
+
+    let available = false;
+    try {
+      available = await this.operations.commandExists(tool.command);
+    } catch {
+      available = false;
+    }
+
+    this.toolStates[toolId] = available ? "available" : "unavailable";
+    this.setStatus(
+      available
+        ? this.t("status.toolAvailable", { tool: tool.label })
+        : this.t("status.toolUnavailable", { tool: tool.label }),
+      available ? "success" : "warning",
+    );
+    await this.refreshToolState(toolId);
+    await this.refreshStatus();
+  }
+
+  async refreshToolState(toolId) {
+    const view = this.toolStateViews.get(toolId);
+    if (view === undefined || this.activeTab !== "settings") {
+      return;
+    }
+
+    const presentation = this.getToolStatePresentation(toolId);
+    const text = truncate(presentation.message, view.maximumLength);
+    const changes = {};
+    if (view.text !== text) {
+      changes.text = text;
+    }
+    if (view.tone !== presentation.tone) {
+      changes.textStyle = toolStateTextStyle(presentation.tone, this.colors);
+    }
+    if (Object.keys(changes).length === 0) {
+      return;
+    }
+
+    await this.updateNode(view.node, changes);
+    view.text = text;
+    view.tone = presentation.tone;
   }
 
   localPreparationOptions(form, branch) {
@@ -2375,6 +3158,7 @@ export class ForegitApp {
   }
 
   registerHitBox(hitBox, scope) {
+    hitBox.scope = scope ?? "base";
     this.hitBoxes.push(hitBox);
     if (scope === "content") {
       this.contentHitBoxes.push(hitBox);
@@ -2382,6 +3166,7 @@ export class ForegitApp {
   }
 
   registerMenuHitBox(hitBox) {
+    hitBox.scope = "content";
     this.hitBoxes.push(hitBox);
     this.menuHitBoxes.push(hitBox);
   }
@@ -2406,16 +3191,20 @@ export class ForegitApp {
     this.tabViews.clear();
     this.statusView = null;
     this.accountStateView = null;
-    this.previewNode = null;
+    this.toolStateViews.clear();
+    this.previewView = null;
     this.previewMaximumLength = 92;
     this.pressedButtonId = null;
     this.scrollViews = {
-      verticalThumb: null,
+      sidebarThumb: null,
+      contentThumb: null,
       horizontalThumb: null,
-      verticalThumbHitBox: null,
+      sidebarThumbHitBox: null,
+      contentThumbHitBox: null,
       horizontalThumbHitBox: null,
     };
     this.chromeMetrics = null;
+    this.paneMetrics = null;
     this.drawRoot = null;
 
     const nodes = [this.chromeRoot, this.root, this.backdropRoot].filter((node) => node !== null);
@@ -2423,7 +3212,10 @@ export class ForegitApp {
     this.menuRoot = null;
     this.statusRoot = null;
     this.contentRoot = null;
+    this.contentViewportRoot = null;
     this.tabsRoot = null;
+    this.sidebarViewportRoot = null;
+    this.brandingRoot = null;
     this.root = null;
     this.backdropRoot = null;
 
@@ -2548,8 +3340,26 @@ export class ForegitApp {
     return node.node;
   }
 
-  async text(x, y, value, style) {
+  async image(x, y, width, height, image) {
     const node = await this.client.createNode(
+      {
+        kind: "image",
+        properties: {
+          x,
+          y,
+          width,
+          height,
+          inputPassthrough: true,
+        },
+        image,
+      },
+      { parent: this.drawRoot ?? this.root },
+    );
+    return node.node;
+  }
+
+  async createTextNode(x, y, value, style) {
+    return this.client.createNode(
       {
         kind: "text",
         properties: { x, y, inputPassthrough: true },
@@ -2558,6 +3368,10 @@ export class ForegitApp {
       },
       { parent: this.drawRoot ?? this.root },
     );
+  }
+
+  async text(x, y, value, style) {
+    const node = await this.createTextNode(x, y, value, style);
     return node.node;
   }
 }
@@ -2596,21 +3410,21 @@ function selectItem(id, label, target, key, options, onChange = null) {
   };
 }
 
-function actionItem(id, label, activate) {
-  return { id, label, kind: "action", activate };
+function actionItem(id, label, activate, { variant = "primary", ...properties } = {}) {
+  return { id, label, kind: "action", activate, variant, ...properties };
 }
 
 function tabLabelStyle(active, colors) {
   return {
-    size: 15,
+    size: CONTROL_TEXT_SIZE,
     weight: active ? "bold" : "normal",
-    color: colors.text,
+    color: active ? colors.text : colors.muted,
   };
 }
 
 function fieldValueStyle(placeholder, colors) {
   return {
-    size: 15,
+    size: CONTROL_TEXT_SIZE,
     color: placeholder ? colors.muted : colors.text,
   };
 }
@@ -2629,14 +3443,22 @@ function remoteTarget(remote) {
 
 function statusTextStyle(tone, colors) {
   return {
-    size: 14,
+    size: LABEL_TEXT_SIZE,
     color: colors[tone] ?? colors.muted,
   };
 }
 
 function accountStateTextStyle(tone, colors) {
   return {
-    size: 13,
+    size: BODY_TEXT_SIZE,
+    color: colors[tone] ?? colors.muted,
+  };
+}
+
+function toolStateTextStyle(tone, colors) {
+  return {
+    size: LABEL_TEXT_SIZE,
+    weight: "bold",
     color: colors[tone] ?? colors.muted,
   };
 }
@@ -2663,6 +3485,18 @@ function compactText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
 }
 
+function charactersForWidth(width, fontSize, minimum) {
+  return Math.max(minimum, Math.floor(Math.max(1, width) / (fontSize * 0.54)));
+}
+
+function estimatedTextWidth(value, size) {
+  return Array.from(value).length * size * 0.54;
+}
+
+function validTextWidth(value) {
+  return Number.isFinite(value) && value > 0;
+}
+
 function isInside(position, bounds) {
   return (
     position.x >= bounds.x &&
@@ -2672,12 +3506,22 @@ function isInside(position, bounds) {
   );
 }
 
+function distanceToInterval(value, minimum, maximum) {
+  if (value < minimum) {
+    return minimum - value;
+  }
+  if (value > maximum) {
+    return value - maximum;
+  }
+  return 0;
+}
+
 function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value));
 }
 
 function centeredTextX(x, width, value, size) {
-  const estimatedWidth = Array.from(value).length * size * 0.54;
+  const estimatedWidth = estimatedTextWidth(value, size);
   return Math.max(x + 12, x + (width - estimatedWidth) / 2);
 }
 

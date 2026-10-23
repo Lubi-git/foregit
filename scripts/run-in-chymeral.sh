@@ -1,5 +1,5 @@
 #!/bin/sh
 set -eu
 
-project_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
-exec node "$project_dir/src/main.js"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+exec "$script_dir/foregit-session.sh"

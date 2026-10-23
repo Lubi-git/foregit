@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { DEFAULT_LANGUAGE } from "./i18n.js";
-import { DEFAULT_THEME, isTheme } from "./themes.js";
+import { DEFAULT_THEME, normalizeTheme } from "./themes.js";
 
 export const DEFAULT_SETTINGS = Object.freeze({
   language: DEFAULT_LANGUAGE,
@@ -30,7 +30,7 @@ export function normalizeSettings(value) {
   const settings = value !== null && typeof value === "object" ? value : {};
   return {
     language: settings.language === "es" ? "es" : DEFAULT_SETTINGS.language,
-    theme: isTheme(settings.theme) ? settings.theme : DEFAULT_SETTINGS.theme,
+    theme: normalizeTheme(settings.theme),
   };
 }
 
