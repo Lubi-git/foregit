@@ -1,4 +1,8 @@
+import { stat } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+
 import { commandExists, formatCommand, runCaptured, runInteractive } from "./commands.js";
+import { chooseDirectory } from "./directory-picker.js";
 import {
   connectAndPushRepository,
   describeLocalRepository,
@@ -24,10 +28,16 @@ import {
   getRemoteUrl,
 } from "./provider-service.js";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "./settings.js";
+import { SceneBatchWriter, resolveSceneNode } from "./scene-batch-writer.js";
 import { getGitignoreOptions } from "./starter-files.js";
 import { getTheme, getThemeOptions } from "./themes.js";
 
 const TAB_IDS = Object.freeze(["repository", "publish", "accounts", "license", "settings"]);
+const DIRECTORY_FIELD_IDS = new Set([
+  "repository.directory",
+  "publish.directory",
+  "license.directory",
+]);
 
 const MIN_APP_WIDTH = 1120;
 const MIN_APP_HEIGHT = 1020;
@@ -58,6 +68,9 @@ const SELECT_ARROW_SIZE = 16 + TEXT_SIZE_DELTA;
 const FIELD_ROW_HEIGHT = 65;
 const FIELD_TOP_OFFSET = 22;
 const FIELD_HEIGHT = 40;
+const FIELD_CARET_WIDTH = 2;
+const FIELD_PICKER_SIZE = 30;
+const FIELD_PICKER_MARGIN = 5;
 const ACTION_ROW_HEIGHT = 60;
 const ACTION_BUTTON_HEIGHT = 47;
 const PAGE_HEADER_HEIGHT = 86;
@@ -83,6 +96,8 @@ export class ForegitApp {
       connectAndPushRepository,
       createRemoteRepository,
       checkProviderConnection,
+      chooseDirectory,
+      resolveDroppedDirectory,
       ...operations,
     };
     this.preferences = { ...DEFAULT_SETTINGS };
@@ -98,6 +113,7 @@ export class ForegitApp {
     this.menuRoot = null;
     this.chromeRoot = null;
     this.drawRoot = null;
+    this.sceneWriter = null;
     this.hitBoxes = [];
     this.contentHitBoxes = [];
     this.menuHitBoxes = [];
@@ -120,6 +136,9 @@ export class ForegitApp {
       contentThumbHitBox: null,
       horizontalThumbHitBox: null,
     };
+    this.externalDropTargets = [];
+    this.externalDropHoverId = null;
+    this.directoryPickerFieldId = null;
     this.chromeMetrics = null;
     this.paneMetrics = null;
     this.scrollDrag = null;
@@ -384,6 +403,19 @@ export class ForegitApp {
 
     if (
       event.kind === "scene" &&
+      (
+        event.event.kind === "external_drop_enter" ||
+        event.event.kind === "external_drop_over" ||
+        event.event.kind === "external_drop_leave" ||
+        event.event.kind === "external_drop"
+      )
+    ) {
+      await this.handleExternalDropEvent(event.event);
+      return;
+    }
+
+    if (
+      event.kind === "scene" &&
       event.event.kind === "pointer_press" &&
       event.event.button.kind === "primary"
     ) {
@@ -400,6 +432,97 @@ export class ForegitApp {
 
     if (event.kind === "key" && event.state === "pressed") {
       await this.handleKey(event);
+    }
+  }
+
+  async handleExternalDropEvent(event) {
+    const target = this.findExternalDropTarget(event.target);
+
+    if (event.kind === "external_drop_enter" || event.kind === "external_drop_over") {
+      await this.setExternalDropHover(target?.item.id ?? null);
+      return;
+    }
+
+    if (event.kind === "external_drop_leave") {
+      if (target !== undefined && this.externalDropHoverId === target.item.id) {
+        await this.setExternalDropHover(null);
+      }
+      return;
+    }
+
+    await this.setExternalDropHover(null);
+    if (target === undefined) {
+      return;
+    }
+
+    const directory = await this.operations.resolveDroppedDirectory(event.files);
+    if (directory === null) {
+      this.setStatus(this.t("error.dropDirectoryRequired"), "error");
+      await this.refreshStatus();
+      return;
+    }
+
+    await this.setFocus(target.item.id);
+    target.item.set(directory);
+    await this.updateFieldVisual(target.item.id);
+    await this.refreshTextDependents(target.item.id);
+    this.setStatus(this.t("status.directoryDropped", { directory }), "success");
+    await this.refreshStatus();
+  }
+
+  findExternalDropTarget(node) {
+    return this.externalDropTargets.find((target) => sameSceneNode(target.node, node));
+  }
+
+  async setExternalDropHover(fieldId) {
+    if (this.externalDropHoverId === fieldId) {
+      return;
+    }
+
+    const previousFieldId = this.externalDropHoverId;
+    this.externalDropHoverId = fieldId;
+    await this.updateFieldVisual(previousFieldId);
+    await this.updateFieldVisual(fieldId);
+  }
+
+  async chooseDirectoryForField(fieldId) {
+    const view = this.fieldViews.get(fieldId);
+    if (view === undefined || !acceptsDirectoryDrop(view.item) || this.directoryPickerFieldId !== null) {
+      return;
+    }
+
+    await this.setFocus(fieldId);
+    this.directoryPickerFieldId = fieldId;
+    this.setStatus(this.t("status.selectingDirectory"), "muted");
+    await this.refreshStatus();
+
+    try {
+      const selection = await this.operations.chooseDirectory({
+        runCaptured: this.operations.runCaptured,
+        title: this.t("directoryPicker.title"),
+        initialDirectory: view.item.get() || process.cwd(),
+      });
+
+      if (selection.kind === "selected") {
+        view.item.set(selection.directory);
+        await this.updateFieldVisual(fieldId);
+        await this.refreshTextDependents(fieldId);
+        this.setStatus(this.t("status.directorySelected", { directory: selection.directory }), "success");
+      } else if (selection.kind === "cancelled") {
+        this.setStatus(this.t("status.directorySelectionCancelled"), "muted");
+      } else if (selection.kind === "unavailable") {
+        this.setStatus(this.t("status.directoryPickerUnavailable"), "warning");
+      } else if (selection.kind === "invalid") {
+        this.setStatus(this.t("error.directoryPickerInvalid"), "error");
+      } else {
+        this.setStatus(this.t("error.directoryPicker", { error: selection.message }), "error");
+      }
+      await this.refreshStatus();
+    } catch (error) {
+      this.setStatus(this.t("error.directoryPicker", { error: errorMessage(error) }), "error");
+      await this.refreshStatus();
+    } finally {
+      this.directoryPickerFieldId = null;
     }
   }
 
@@ -1096,13 +1219,27 @@ export class ForegitApp {
     }
 
     const previousTabId = this.activeTab;
+    const previousFocusId = this.focusId;
     this.activeTab = tabId;
     this.focusId = this.getFocusItems()[0].id;
-    await this.closeSelectMenu();
     const replaceViewport = this.needsContentViewportRebuild();
-    await this.updateTabVisual(previousTabId);
-    await this.updateTabVisual(tabId);
-    await this.rebuildContent({ replaceViewport });
+    try {
+      if (this.supportsSceneBatch()) {
+        await this.rebuildContent({
+          replaceViewport,
+          tabVisuals: [previousTabId, tabId],
+        });
+      } else {
+        await this.closeSelectMenu();
+        await this.updateTabVisual(previousTabId);
+        await this.updateTabVisual(tabId);
+        await this.rebuildContent({ replaceViewport });
+      }
+    } catch (error) {
+      this.activeTab = previousTabId;
+      this.focusId = previousFocusId;
+      throw error;
+    }
   }
 
   async render() {
@@ -1110,12 +1247,49 @@ export class ForegitApp {
       return;
     }
 
+    if (this.supportsSceneBatch()) {
+      await this.renderAtomically();
+      return;
+    }
+
+    await this.renderSequentially();
+  }
+
+  async renderSequentially() {
     await this.clearScene();
+    await this.buildScene();
+  }
+
+  async renderAtomically() {
+    const previousScene = this.captureSceneState();
+    const previousWriter = this.sceneWriter;
+    const writer = new SceneBatchWriter(this.client);
+
+    this.resetSceneState();
+    this.sceneWriter = writer;
+    try {
+      for (const node of this.getSceneRootNodes(previousScene)) {
+        await writer.removeNode(node);
+      }
+      await this.buildScene();
+      this.sceneWriter = previousWriter;
+      await writer.commit();
+    } catch (error) {
+      this.sceneWriter = previousWriter;
+      await this.removeSceneImages({ roundedImageCache: this.roundedImageCache });
+      this.restoreSceneState(previousScene);
+      throw error;
+    }
+
+    await this.removeSceneImages(previousScene);
+  }
+
+  async buildScene() {
     const metrics = this.getScrollMetrics();
     this.clampScroll(metrics);
     this.layout = this.getLayout(metrics);
 
-    const backdrop = await this.client.createNode(
+    const backdrop = await this.createNode(
       {
         kind: "rectangle",
         properties: {
@@ -1131,7 +1305,7 @@ export class ForegitApp {
     );
     this.backdropRoot = backdrop.node;
 
-    const root = await this.client.createNode(
+    const root = await this.createNode(
       {
         kind: "empty",
         properties: {
@@ -1262,7 +1436,7 @@ export class ForegitApp {
 
   async createChildRoot(zIndex, parent = this.root, properties = {}) {
     const layout = this.layout ?? this.getLayout();
-    const child = await this.client.createNode(
+    const child = await this.createNode(
       {
         kind: "empty",
         properties: {
@@ -1620,7 +1794,15 @@ export class ForegitApp {
     }
   }
 
-  async rebuildContent({ replaceViewport = false } = {}) {
+  async rebuildContent(options = {}) {
+    if (this.supportsSceneBatch()) {
+      await this.rebuildContentAtomically(options);
+      return;
+    }
+    await this.rebuildContentSequentially(options);
+  }
+
+  async rebuildContentSequentially({ replaceViewport = false } = {}) {
     const selectedMenuId = this.openSelectId;
     await this.removeMenuRoot();
     const metrics = this.getScrollMetrics();
@@ -1631,6 +1813,104 @@ export class ForegitApp {
     } else {
       await this.removeContentRoot();
     }
+
+    this.paneMetrics = paneMetrics;
+    this.clampScroll(metrics, this.paneMetrics);
+
+    if (replaceViewport) {
+      this.contentViewportRoot = await this.createPaneViewport("content", 0);
+    }
+
+    this.contentRoot = await this.createPaneContentRoot("content");
+    await this.withDrawRoot(this.contentRoot, async () => {
+      await this.drawActiveContent(
+        0,
+        0,
+        this.paneMetrics.content.documentWidth,
+      );
+    });
+
+    if (replaceViewport) {
+      await this.drawPaneScrollbar("content", this.contentViewportRoot);
+    } else {
+      await this.updateScrollPosition(metrics, this.paneMetrics, new Set(["content"]));
+    }
+
+    if (selectedMenuId !== null && this.selectLayouts.some((layout) => layout.item.id === selectedMenuId)) {
+      this.openSelectId = selectedMenuId;
+      await this.drawOpenSelectMenu();
+    } else {
+      this.openSelectId = null;
+    }
+  }
+
+  async rebuildContentAtomically({ replaceViewport = false, tabVisuals = null } = {}) {
+    const previousScene = this.captureSceneState();
+    previousScene.roundedImageCache = new Map(this.roundedImageCache);
+    previousScene.scrollViews = { ...this.scrollViews };
+    previousScene.tabViews = new Map(
+      [...this.tabViews.entries()].map(([tabId, view]) => [tabId, { ...view }]),
+    );
+    const previousWriter = this.sceneWriter;
+    const writer = new SceneBatchWriter(this.client, { aliasPrefix: "foregit-content" });
+    const selectedMenuId = tabVisuals === null ? this.openSelectId : null;
+
+    this.sceneWriter = writer;
+    try {
+      const rootToRemove = replaceViewport
+        ? previousScene.contentViewportRoot
+        : previousScene.contentRoot ?? previousScene.menuRoot;
+      if (rootToRemove !== null && rootToRemove !== undefined) {
+        await writer.removeNode(rootToRemove);
+      }
+
+      this.resetContentSceneState({ replaceViewport });
+      if (tabVisuals !== null) {
+        this.openSelectId = null;
+        this.tabViews = new Map(
+          [...this.tabViews.entries()].map(([tabId, view]) => [tabId, { ...view }]),
+        );
+        for (const tabId of tabVisuals) {
+          await this.updateTabVisual(tabId);
+        }
+      }
+
+      await this.buildContentReplacement({ replaceViewport, selectedMenuId });
+      this.sceneWriter = previousWriter;
+      await writer.commit();
+    } catch (error) {
+      this.sceneWriter = previousWriter;
+      await this.removeNewRoundedImages(previousScene.roundedImageCache);
+      this.restoreSceneState(previousScene);
+      throw error;
+    }
+  }
+
+  resetContentSceneState({ replaceViewport }) {
+    this.removeTrackedHitBoxes(this.menuHitBoxes);
+    this.menuHitBoxes = [];
+    this.menuRoot = null;
+    this.contentRoot = null;
+    this.clearContentState();
+    this.externalDropTargets = this.externalDropTargets.filter((target) => target.scope !== "content");
+    this.externalDropHoverId = null;
+
+    if (!replaceViewport) {
+      return;
+    }
+
+    this.contentViewportRoot = null;
+    this.viewportHitBoxes = this.viewportHitBoxes.filter((hitBox) => hitBox.paneName !== "content");
+    this.scrollViews.contentThumb = null;
+    this.scrollViews.contentThumbHitBox = null;
+    if (this.scrollDrag?.axis === "content") {
+      this.scrollDrag = null;
+    }
+  }
+
+  async buildContentReplacement({ replaceViewport, selectedMenuId }) {
+    const metrics = this.getScrollMetrics();
+    const paneMetrics = this.getPaneScrollMetrics(this.layout);
 
     this.paneMetrics = paneMetrics;
     this.clampScroll(metrics, this.paneMetrics);
@@ -1686,13 +1966,13 @@ export class ForegitApp {
     this.removeTrackedHitBoxes(this.contentHitBoxes);
     this.contentHitBoxes = [];
     this.selectLayouts = [];
-    this.fieldViews.clear();
-    this.buttonViews.clear();
+    this.fieldViews = new Map();
+    this.buttonViews = new Map();
     this.buttonHitBoxes = [];
     this.pressedButtonId = null;
     this.previewView = null;
     this.accountStateView = null;
-    this.toolStateViews.clear();
+    this.toolStateViews = new Map();
   }
 
   async drawRepository(x, y, width) {
@@ -1964,14 +2244,18 @@ export class ForegitApp {
     const fieldHeight = FIELD_HEIGHT;
     const maximumLength = charactersForWidth(width - 68, CONTROL_TEXT_SIZE, 12);
     const visualState = this.getFieldVisualState(item, item.id, maximumLength);
+    const acceptsExternalDrop = this.supportsExternalDrop() && acceptsDirectoryDrop(item);
+    const hasDirectoryPicker = acceptsDirectoryDrop(item);
     await this.text(x, y, item.label, { size: LABEL_TEXT_SIZE, weight: "bold", color: this.colors.muted });
     const frameVisuals = await this.createRoundedVisuals(width, fieldHeight, {
       normal: this.colors.fieldBorder,
       focused: this.colors.fieldFocusBorder,
+      dropTarget: this.colors.fieldDropTargetBorder,
     });
     const fillVisuals = await this.createRoundedVisuals(width - 2, fieldHeight - 2, {
       normal: this.colors.field,
       focused: this.colors.fieldFocused,
+      dropTarget: this.colors.fieldDropTarget,
     });
     const background = await this.roundedRectangle(
       x,
@@ -1980,6 +2264,7 @@ export class ForegitApp {
       fieldHeight,
       frameVisuals[visualState.frame],
       true,
+      acceptsExternalDrop,
     );
     const fill = await this.roundedRectangle(
       x + 1,
@@ -1995,6 +2280,66 @@ export class ForegitApp {
       visualState.value,
       fieldValueStyle(visualState.placeholder, this.colors),
     );
+    let caret = null;
+
+    if (item.kind === "text") {
+      const caretNode = await this.createNode(
+        {
+          kind: "rectangle",
+          properties: {
+            x: textCaretX(x, width, visualState),
+            y: fieldY + 9,
+            width: FIELD_CARET_WIDTH,
+            height: fieldHeight - 18,
+            visible: visualState.caretVisible,
+            inputPassthrough: true,
+          },
+          color: this.colors.accent,
+        },
+        { parent: this.drawRoot ?? this.root },
+      );
+      caret = {
+        node: caretNode.node,
+        x: textCaretX(x, width, visualState),
+        visible: visualState.caretVisible,
+      };
+    }
+
+    let directoryPicker = null;
+    if (hasDirectoryPicker) {
+      const pickerX = x + width - FIELD_PICKER_MARGIN - FIELD_PICKER_SIZE;
+      const pickerVisuals = await this.createRoundedVisuals(FIELD_PICKER_SIZE, FIELD_PICKER_SIZE, {
+        normal: this.colors.buttonSecondary,
+        focused: this.colors.buttonSecondaryFocused,
+        dropTarget: this.colors.fieldDropTarget,
+      });
+      const visual = directoryPickerVisualName(visualState);
+      const backgroundNode = await this.roundedRectangle(
+        pickerX,
+        fieldY + FIELD_PICKER_MARGIN,
+        FIELD_PICKER_SIZE,
+        FIELD_PICKER_SIZE,
+        pickerVisuals[visual],
+        true,
+        acceptsExternalDrop,
+      );
+      const label = await this.text(
+        centeredTextX(pickerX, FIELD_PICKER_SIZE, "…", CONTROL_TEXT_SIZE),
+        fieldY + 7,
+        "…",
+        { size: CONTROL_TEXT_SIZE, weight: "bold", color: this.colors.text },
+      );
+      directoryPicker = {
+        background: backgroundNode,
+        label,
+        x: pickerX,
+        y: fieldY + FIELD_PICKER_MARGIN,
+        width: FIELD_PICKER_SIZE,
+        height: FIELD_PICKER_SIZE,
+        visuals: pickerVisuals,
+        visual,
+      };
+    }
     let arrow = null;
 
     if (item.kind === "select") {
@@ -2010,12 +2355,22 @@ export class ForegitApp {
       background,
       fill,
       value: valueNode,
+      caret,
       arrow,
+      directoryPicker,
+      x,
+      width,
       maximumLength,
       visualState,
       frameVisuals,
       fillVisuals,
     });
+    if (acceptsExternalDrop) {
+      this.externalDropTargets.push({ node: background, item, scope: "content" });
+      if (directoryPicker !== null) {
+        this.externalDropTargets.push({ node: directoryPicker.background, item, scope: "content" });
+      }
+    }
     this.registerHitBox(
       {
         x,
@@ -2033,6 +2388,20 @@ export class ForegitApp {
       },
       "content",
     );
+    if (directoryPicker !== null) {
+      this.registerHitBox(
+        {
+          x: directoryPicker.x,
+          y: directoryPicker.y,
+          width: directoryPicker.width,
+          height: directoryPicker.height,
+          activate: async () => {
+            await this.chooseDirectoryForField(item.id);
+          },
+        },
+        "content",
+      );
+    }
   }
 
   async updateFieldVisual(fieldId) {
@@ -2067,19 +2436,44 @@ export class ForegitApp {
       await this.updateNode(view.arrow, { text: next.arrow });
     }
 
+    if (view.caret !== null) {
+      const x = textCaretX(view.x, view.width, next);
+      if (view.caret.x !== x || view.caret.visible !== next.caretVisible) {
+        await this.updateNode(view.caret.node, {
+          properties: { x, visible: next.caretVisible },
+        });
+        view.caret.x = x;
+        view.caret.visible = next.caretVisible;
+      }
+    }
+
+    if (view.directoryPicker !== null) {
+      const visual = directoryPickerVisualName(next);
+      if (view.directoryPicker.visual !== visual) {
+        await this.updateNode(view.directoryPicker.background, {
+          visual: view.directoryPicker.visuals[visual],
+        });
+        view.directoryPicker.visual = visual;
+      }
+    }
+
     view.visualState = next;
   }
 
   getFieldVisualState(item, fieldId, maximumLength) {
     const rawDisplayValue = item.kind === "select" ? item.getLabel() : item.get();
     const displayValue = item.sensitive ? maskFieldValue(rawDisplayValue) : rawDisplayValue;
-    const placeholder = displayValue.length === 0;
     const focused = this.focusId === fieldId;
+    const placeholder = displayValue.length === 0 && !(item.kind === "text" && focused);
+    const dropTarget = this.externalDropHoverId === fieldId;
     return {
-      frame: focused ? "focused" : "normal",
-      fill: focused ? "focused" : "normal",
+      frame: dropTarget ? "dropTarget" : focused ? "focused" : "normal",
+      fill: dropTarget ? "dropTarget" : focused ? "focused" : "normal",
       value: truncate(placeholder ? item.placeholder : displayValue, maximumLength),
       placeholder,
+      focused,
+      dropTarget,
+      caretVisible: item.kind === "text" && focused,
       arrow: item.kind === "select" ? (this.openSelectId === fieldId ? "▴" : "▾") : null,
     };
   }
@@ -2356,7 +2750,7 @@ export class ForegitApp {
       return;
     }
 
-    const chrome = await this.client.createNode(
+    const chrome = await this.createNode(
       {
         kind: "empty",
         properties: {
@@ -2550,8 +2944,11 @@ export class ForegitApp {
       return;
     }
 
-    if (this.supportsPresentation()) {
-      this.client.presentScene(updates);
+    if (this.sceneWriter === null && this.supportsPresentation()) {
+      this.client.presentScene(updates.map((update) => ({
+        ...update,
+        node: resolveSceneNode(update.node),
+      })));
       return;
     }
 
@@ -2683,6 +3080,21 @@ export class ForegitApp {
       typeof this.client.presentScene === "function" &&
       typeof this.client.hasCapability === "function" &&
       this.client.hasCapability("presentation")
+    );
+  }
+
+  supportsSceneBatch() {
+    return (
+      typeof this.client.applySceneBatch === "function" &&
+      typeof this.client.hasCapability === "function" &&
+      this.client.hasCapability("scene_batch")
+    );
+  }
+
+  supportsExternalDrop() {
+    return (
+      typeof this.client.hasCapability === "function" &&
+      this.client.hasCapability("external_drop")
     );
   }
 
@@ -3179,19 +3591,103 @@ export class ForegitApp {
     this.hitBoxes = this.hitBoxes.filter((hitBox) => !removed.has(hitBox));
   }
 
-  async clearScene() {
+  captureSceneState() {
+    return {
+      backdropRoot: this.backdropRoot,
+      root: this.root,
+      brandingRoot: this.brandingRoot,
+      sidebarViewportRoot: this.sidebarViewportRoot,
+      tabsRoot: this.tabsRoot,
+      contentViewportRoot: this.contentViewportRoot,
+      contentRoot: this.contentRoot,
+      statusRoot: this.statusRoot,
+      menuRoot: this.menuRoot,
+      chromeRoot: this.chromeRoot,
+      drawRoot: this.drawRoot,
+      hitBoxes: this.hitBoxes,
+      contentHitBoxes: this.contentHitBoxes,
+      menuHitBoxes: this.menuHitBoxes,
+      viewportHitBoxes: this.viewportHitBoxes,
+      selectLayouts: this.selectLayouts,
+      fieldViews: this.fieldViews,
+      buttonViews: this.buttonViews,
+      buttonHitBoxes: this.buttonHitBoxes,
+      tabViews: this.tabViews,
+      statusView: this.statusView,
+      accountStateView: this.accountStateView,
+      toolStateViews: this.toolStateViews,
+      previewView: this.previewView,
+      previewMaximumLength: this.previewMaximumLength,
+      pressedButtonId: this.pressedButtonId,
+      openSelectId: this.openSelectId,
+      scrollDrag: this.scrollDrag,
+      scrollViews: this.scrollViews,
+      externalDropTargets: this.externalDropTargets,
+      externalDropHoverId: this.externalDropHoverId,
+      directoryPickerFieldId: this.directoryPickerFieldId,
+      chromeMetrics: this.chromeMetrics,
+      paneMetrics: this.paneMetrics,
+      roundedImageCache: this.roundedImageCache,
+      layout: this.layout,
+      scroll: this.scroll,
+      scrollTarget: this.scrollTarget,
+    };
+  }
+
+  restoreSceneState(state) {
+    this.backdropRoot = state.backdropRoot;
+    this.root = state.root;
+    this.brandingRoot = state.brandingRoot;
+    this.sidebarViewportRoot = state.sidebarViewportRoot;
+    this.tabsRoot = state.tabsRoot;
+    this.contentViewportRoot = state.contentViewportRoot;
+    this.contentRoot = state.contentRoot;
+    this.statusRoot = state.statusRoot;
+    this.menuRoot = state.menuRoot;
+    this.chromeRoot = state.chromeRoot;
+    this.drawRoot = state.drawRoot;
+    this.hitBoxes = state.hitBoxes;
+    this.contentHitBoxes = state.contentHitBoxes;
+    this.menuHitBoxes = state.menuHitBoxes;
+    this.viewportHitBoxes = state.viewportHitBoxes;
+    this.selectLayouts = state.selectLayouts;
+    this.fieldViews = state.fieldViews;
+    this.buttonViews = state.buttonViews;
+    this.buttonHitBoxes = state.buttonHitBoxes;
+    this.tabViews = state.tabViews;
+    this.statusView = state.statusView;
+    this.accountStateView = state.accountStateView;
+    this.toolStateViews = state.toolStateViews;
+    this.previewView = state.previewView;
+    this.previewMaximumLength = state.previewMaximumLength;
+    this.pressedButtonId = state.pressedButtonId;
+    this.openSelectId = state.openSelectId;
+    this.scrollDrag = state.scrollDrag;
+    this.scrollViews = state.scrollViews;
+    this.externalDropTargets = state.externalDropTargets;
+    this.externalDropHoverId = state.externalDropHoverId;
+    this.directoryPickerFieldId = state.directoryPickerFieldId;
+    this.chromeMetrics = state.chromeMetrics;
+    this.paneMetrics = state.paneMetrics;
+    this.roundedImageCache = state.roundedImageCache;
+    this.layout = state.layout;
+    this.scroll = state.scroll;
+    this.scrollTarget = state.scrollTarget;
+  }
+
+  resetSceneState() {
     this.hitBoxes = [];
     this.contentHitBoxes = [];
     this.menuHitBoxes = [];
     this.viewportHitBoxes = [];
     this.selectLayouts = [];
-    this.fieldViews.clear();
-    this.buttonViews.clear();
+    this.fieldViews = new Map();
+    this.buttonViews = new Map();
     this.buttonHitBoxes = [];
-    this.tabViews.clear();
+    this.tabViews = new Map();
     this.statusView = null;
     this.accountStateView = null;
-    this.toolStateViews.clear();
+    this.toolStateViews = new Map();
     this.previewView = null;
     this.previewMaximumLength = 92;
     this.pressedButtonId = null;
@@ -3201,13 +3697,13 @@ export class ForegitApp {
       horizontalThumb: null,
       sidebarThumbHitBox: null,
       contentThumbHitBox: null,
-      horizontalThumbHitBox: null,
     };
+    this.externalDropTargets = [];
+    this.externalDropHoverId = null;
+    this.directoryPickerFieldId = null;
     this.chromeMetrics = null;
     this.paneMetrics = null;
     this.drawRoot = null;
-
-    const nodes = [this.chromeRoot, this.root, this.backdropRoot].filter((node) => node !== null);
     this.chromeRoot = null;
     this.menuRoot = null;
     this.statusRoot = null;
@@ -3218,31 +3714,77 @@ export class ForegitApp {
     this.brandingRoot = null;
     this.root = null;
     this.backdropRoot = null;
+    this.roundedImageCache = new Map();
+  }
 
-    for (const node of nodes) {
-      await this.removeNode(node);
-    }
+  getSceneRootNodes(state) {
+    return [...new Set(
+      [state.chromeRoot, state.root, state.backdropRoot]
+        .filter((node) => node !== null && node !== undefined)
+        .map((node) => resolveSceneNode(node)),
+    )];
+  }
 
-    const images = [...this.roundedImageCache.values()];
-    this.roundedImageCache.clear();
-    for (const image of images) {
+  async removeSceneImages(state) {
+    for (const image of new Set(state.roundedImageCache.values())) {
       await this.removeImage(image);
     }
   }
 
+  async removeNewRoundedImages(previousImages) {
+    for (const [key, image] of this.roundedImageCache) {
+      if (!previousImages.has(key)) {
+        await this.removeImage(image);
+      }
+    }
+  }
+
+  async clearScene() {
+    const scene = this.captureSceneState();
+    this.resetSceneState();
+    for (const node of this.getSceneRootNodes(scene)) {
+      await this.removeNode(node);
+    }
+    await this.removeSceneImages(scene);
+  }
+
+  async createNode(node, options = {}) {
+    if (this.sceneWriter !== null) {
+      return this.sceneWriter.createNode(node, options);
+    }
+    const resolvedOptions = options.parent === undefined
+      ? options
+      : { ...options, parent: resolveSceneNode(options.parent) };
+    return this.client.createNode(node, resolvedOptions);
+  }
+
   async updateNode(node, changes) {
-    if (node === null || node === undefined || typeof this.client.setNode !== "function") {
+    if (node === null || node === undefined) {
       return;
     }
-    await this.client.setNode(node, changes);
+    if (this.sceneWriter !== null) {
+      await this.sceneWriter.setNode(node, changes);
+      return;
+    }
+    if (typeof this.client.setNode !== "function") {
+      return;
+    }
+    await this.client.setNode(resolveSceneNode(node), changes);
   }
 
   async removeNode(node) {
-    if (node === null || node === undefined || typeof this.client.removeNode !== "function") {
+    if (node === null || node === undefined) {
+      return;
+    }
+    if (this.sceneWriter !== null) {
+      await this.sceneWriter.removeNode(node);
+      return;
+    }
+    if (typeof this.client.removeNode !== "function") {
       return;
     }
     try {
-      await this.client.removeNode(node);
+      await this.client.removeNode(resolveSceneNode(node));
     } catch {
     }
   }
@@ -3258,7 +3800,7 @@ export class ForegitApp {
   }
 
   async rectangle(x, y, width, height, color, interactive) {
-    const node = await this.client.createNode(
+    const node = await this.createNode(
       {
         kind: "rectangle",
         properties: {
@@ -3307,23 +3849,24 @@ export class ForegitApp {
     return { kind: "image", image };
   }
 
-  async roundedRectangle(x, y, width, height, visual, interactive) {
+  async roundedRectangle(x, y, width, height, visual, interactive, externalDropEnabled = false) {
     const properties = {
       x,
       y,
       width,
       height,
       inputPassthrough: !interactive,
+      ...(externalDropEnabled ? { externalDropEnabled: true } : {}),
     };
     const definition = visual.kind === "image"
       ? { kind: "image", properties, image: visual.image }
       : { kind: "rectangle", properties, color: visual.color };
-    const node = await this.client.createNode(definition, { parent: this.drawRoot ?? this.root });
+    const node = await this.createNode(definition, { parent: this.drawRoot ?? this.root });
     return node.node;
   }
 
   async chromeRectangle(x, y, width, height, color, interactive) {
-    const node = await this.client.createNode(
+    const node = await this.createNode(
       {
         kind: "rectangle",
         properties: {
@@ -3341,7 +3884,7 @@ export class ForegitApp {
   }
 
   async image(x, y, width, height, image) {
-    const node = await this.client.createNode(
+    const node = await this.createNode(
       {
         kind: "image",
         properties: {
@@ -3359,7 +3902,7 @@ export class ForegitApp {
   }
 
   async createTextNode(x, y, value, style) {
-    return this.client.createNode(
+    return this.createNode(
       {
         kind: "text",
         properties: { x, y, inputPassthrough: true },
@@ -3388,6 +3931,48 @@ function textItem(id, label, target, key, placeholder, { sensitive = false } = {
       target[key] = value;
     },
   };
+}
+
+function acceptsDirectoryDrop(item) {
+  return item.kind === "text" && DIRECTORY_FIELD_IDS.has(item.id);
+}
+
+function textCaretX(x, width, visualState) {
+  const valueWidth = visualState.placeholder
+    ? 0
+    : estimatedTextWidth(visualState.value, CONTROL_TEXT_SIZE);
+  return Math.min(x + width - 20, x + 14 + valueWidth);
+}
+
+function directoryPickerVisualName(visualState) {
+  if (visualState.dropTarget) {
+    return "dropTarget";
+  }
+  return visualState.focused ? "focused" : "normal";
+}
+
+function sameSceneNode(left, right) {
+  try {
+    return resolveSceneNode(left) === resolveSceneNode(right);
+  } catch {
+    return false;
+  }
+}
+
+async function resolveDroppedDirectory(files) {
+  for (const file of files) {
+    if (typeof file?.uri !== "string" || !file.uri.startsWith("file:")) {
+      continue;
+    }
+    try {
+      const directory = fileURLToPath(file.uri);
+      if ((await stat(directory)).isDirectory()) {
+        return directory;
+      }
+    } catch {
+    }
+  }
+  return null;
 }
 
 function selectItem(id, label, target, key, options, onChange = null) {

@@ -46,7 +46,7 @@ The **Accounts** tab shows the current in-application account state. It can chec
 ## Requirements
 
 - Node.js 22 or newer.
-- Chymeral 1.5.0 or newer for CLP v2.1 presentation and native window metadata.
+- Chymeral 1.7.0 or newer for the complete CLP v2.4 experience.
 - Git only for **Create local project** and **Publish** workflows.
 - `gh` only for GitHub operations.
 - `glab` only for GitLab.com operations.
@@ -73,11 +73,6 @@ On Windows, run:
 scripts\launch-foregit.cmd
 ```
 
-The Windows dedicated launcher needs the matching Chymeral checkout with its
-`.cmd` session-launcher fix. The public Chymeral `1.5.0` release still supports
-`npm start` from an existing terminal, but the direct application window will
-ship with the next Chymeral patch release.
-
 The launchers find `chymeral` / `chymeral.exe` on `PATH`. Set `CHYMERAL_BIN` to an executable path when using a portable Chymeral installation:
 
 ```sh
@@ -96,9 +91,20 @@ apply Foregit's icon as well as its title. Set `CHYMERAL_FORCE_X11=0` only when
 testing native Wayland; Chymeral preserves the title there but current winit
 backends do not expose dynamic application icons.
 
-Use the mouse or `Tab` to focus controls. `Enter` opens a selector or activates a button; arrow keys change a focused selector; `Esc` or `Ctrl+Q` closes the graphical session.
+Use the mouse or `Tab` to focus controls. Focused text fields show an insertion caret; `Enter` opens a selector or activates a button; arrow keys change a focused selector; `Esc` or `Ctrl+Q` closes the graphical session.
 
 Foregit uses a compact application layout rather than a terminal form: a persistent sidebar switches workflows, each workflow has a focused page header, and configuration, account state, and planned operation are separated into cards. When a workflow needs more vertical room, the canvas becomes scrollable; use the mouse wheel or drag the themed scroll thumb. The layout has a minimum width of `760` logical pixels and remains navigable in smaller windows.
+
+## Chymeral integration
+
+Foregit requests the following optional Chymeral capabilities when its host provides them:
+
+- `scene_batch` presents the initial scene and content-page replacements as one atomic retained-scene transition. The persistent frame and sidebar stay intact when changing workflows. A compatible host without this capability uses Foregit's explicit sequential fallback instead.
+- `presentation` coalesces scrolling updates without rebuilding the scene.
+- `window_metadata` gives the application its own title and bundled icon.
+- `external_drop` accepts a dropped local directory in **Create local project**, **Publish**, and **License** directory fields. Foregit validates every dropped `file:` URI as an existing local directory before using it.
+
+Directory fields also include a `…` button that opens the system folder selector: Windows uses PowerShell's native folder dialog, while Linux uses `zenity` or `kdialog` when available. These helpers are optional and run only when the button is used. External directory drops are available on Windows and Linux under X11 or Xwayland. Type or paste a path normally when neither mechanism is available, including current native Wayland backends.
 
 Open **Settings** to choose English or Spanish and a neutral **Light** or **Dark** appearance. The same page can check Git, GitHub CLI, and GitLab CLI independently without making any of them a global dependency. Existing Git Orange, Ocean Blue, and Forest Green preferences migrate to Dark automatically. These two preferences are stored in the platform configuration directory:
 
@@ -109,6 +115,8 @@ Open **Settings** to choose English or Spanish and a neutral **Light** or **Dark
 
 - Child processes use `spawn()` with argument arrays and `shell: false`; user input is never interpolated into a shell command.
 - Local file and Git paths are built with Node's `path` module, so the application does not depend on Linux-only home directories or path separators.
+- System folder selectors receive fixed argument arrays, and Foregit rechecks their result as an accessible local directory.
+- External drops are limited to existing local directories; non-file URIs, files, and inaccessible paths are rejected before a workflow uses them.
 - All local Git changes are explicit: starter files are non-destructive, uncommitted changes need confirmation, and an existing remote needs replacement confirmation.
 - A remote may already exist if provider creation succeeds but a later local push fails. Foregit leaves the failure visible so the repository can be repaired and pushed again safely.
 

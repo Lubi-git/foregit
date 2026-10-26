@@ -1,6 +1,6 @@
 {
   "name": "foregit",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A branded desktop workspace for creating and publishing Git remotes through Chymeral.",
   "license": "MIT",
   "private": true,
@@ -14,6 +14,6 @@
     "check": "node --check src/*.js && node --test"
   },
   "dependencies": {
-    "@chymeral/node-sdk": "^1.5.0"
+    "@chymeral/node-sdk": "^1.7.0"
   }
 }

@@ -3,8 +3,14 @@ import test from "node:test";
 
 import { ForegitApp } from "../src/foregit-app.js";
 
-function createSceneClient({ presentation = false, brandTitleMetrics = undefined } = {}) {
+function createSceneClient({
+  presentation = false,
+  sceneBatch = false,
+  externalDrop = false,
+  brandTitleMetrics = undefined,
+} = {}) {
   const created = [];
+  const batches = [];
   const updated = [];
   const presented = [];
   const removed = [];
@@ -13,8 +19,21 @@ function createSceneClient({ presentation = false, brandTitleMetrics = undefined
   let nextNode = 0;
   let nextImage = 0;
 
+  let nextBatchFailure = null;
+  const capabilities = new Set();
+  if (presentation) {
+    capabilities.add("presentation");
+  }
+  if (sceneBatch) {
+    capabilities.add("scene_batch");
+  }
+  if (externalDrop) {
+    capabilities.add("external_drop");
+  }
+
   return {
     created,
+    batches,
     updated,
     presented,
     removed,
@@ -32,7 +51,38 @@ function createSceneClient({ presentation = false, brandTitleMetrics = undefined
     setNode: async (node, changes) => {
       updated.push({ node, changes });
     },
-    hasCapability: (capability) => presentation && capability === "presentation",
+    hasCapability: (capability) => capabilities.has(capability),
+    failNextSceneBatch: (error = new Error("scene batch rejected")) => {
+      nextBatchFailure = error;
+    },
+    applySceneBatch: async (batch) => {
+      const operations = batch.operations;
+      batches.push(operations);
+      if (nextBatchFailure !== null) {
+        const error = nextBatchFailure;
+        nextBatchFailure = null;
+        throw error;
+      }
+
+      const nodes = {};
+      for (const operation of operations) {
+        if (operation.op !== "create_node") {
+          continue;
+        }
+        const node = `node-${nextNode}`;
+        nextNode += 1;
+        const createdNode = { node };
+        if (
+          operation.node.kind === "text" &&
+          operation.node.text === "Foregit" &&
+          brandTitleMetrics !== undefined
+        ) {
+          createdNode.textMetrics = brandTitleMetrics;
+        }
+        nodes[operation.alias] = createdNode;
+      }
+      return { nodes, operations: [] };
+    },
     presentScene: (updates) => {
       presented.push([...updates]);
       return `presentation-${presented.length}`;
@@ -64,6 +114,12 @@ function sidebarScreenPosition(app, position) {
     x: app.paneMetrics.sidebar.x + position.x - app.scroll.x,
     y: app.paneMetrics.sidebar.y + position.y - app.scroll.sidebarY,
   };
+}
+
+function sceneNodeHandle(node) {
+  return node !== null && typeof node === "object" && "node" in node
+    ? node.node
+    : node;
 }
 
 test("activa un control con el primer clic de escena", async () => {
@@ -261,6 +317,176 @@ test("mantiene un tamaño mínimo navegable en una ventana pequeña", async () =
     ),
   );
   assert.notEqual(app.chromeRoot, null);
+});
+
+test("scene_batch presenta la primera escena como una transición atómica", async () => {
+  const client = createSceneClient({ sceneBatch: true });
+  const app = new ForegitApp(client);
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+
+  assert.equal(client.created.length, 0);
+  assert.equal(client.batches.length, 1);
+  const operations = client.batches[0];
+  assert.ok(operations.length > 1);
+  assert.ok(operations.length <= 512);
+  assert.ok(operations.some((operation) => (
+    operation.op === "create_node" &&
+    operation.node.kind === "text" &&
+    operation.node.text === "Foregit"
+  )));
+  assert.match(sceneNodeHandle(app.root), /^node-/);
+  assert.match(sceneNodeHandle(app.contentRoot), /^node-/);
+  assert.equal(app.sceneWriter, null);
+});
+
+test("los selectores creados después de scene_batch usan handles CLP resueltos", async () => {
+  const client = createSceneClient({ sceneBatch: true });
+  const createNode = client.createNode;
+  client.createNode = async (definition, options = {}) => {
+    if (options.parent !== undefined) {
+      assert.match(options.parent, /^node-/);
+    }
+    return createNode(definition, options);
+  };
+  const app = new ForegitApp(client);
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  await app.toggleSelectMenu("repository.provider");
+
+  assert.notEqual(app.menuRoot, null);
+  assert.ok(client.created.length > 0);
+});
+
+test("scene_batch reemplaza solo el contenido y las pestañas afectadas", async () => {
+  const client = createSceneClient({ sceneBatch: true });
+  const app = new ForegitApp(client);
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const initialRoot = app.root;
+  const initialBackdrop = app.backdropRoot;
+  const initialContentRoot = app.contentRoot;
+  const initialRepositoryTab = app.tabViews.get("repository").background;
+  client.batches.length = 0;
+
+  await app.switchTab("publish");
+
+  assert.equal(client.created.length, 0);
+  assert.equal(client.batches.length, 1);
+  assert.equal(app.root, initialRoot);
+  assert.equal(app.backdropRoot, initialBackdrop);
+  assert.notEqual(app.contentRoot, initialContentRoot);
+  assert.equal(app.activeTab, "publish");
+
+  const operations = client.batches[0];
+  assert.ok(operations.some((operation) => (
+    operation.op === "remove_node" && operation.node === sceneNodeHandle(initialContentRoot)
+  )));
+  assert.ok(operations.some((operation) => (
+    operation.op === "set_node" && operation.node === sceneNodeHandle(initialRepositoryTab)
+  )));
+  assert.ok(!operations.some((operation) => (
+    operation.op === "remove_node" &&
+    (
+      operation.node === sceneNodeHandle(initialRoot) ||
+      operation.node === sceneNodeHandle(initialBackdrop)
+    )
+  )));
+});
+
+test("scene_batch conserva la escena visible si el host rechaza un reemplazo", async () => {
+  const client = createSceneClient({ sceneBatch: true });
+  const app = new ForegitApp(client);
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const initialRoot = app.root;
+  const initialContentRoot = app.contentRoot;
+  const initialFocus = app.focusId;
+  client.failNextSceneBatch();
+
+  await assert.rejects(app.switchTab("publish"), /scene batch rejected/);
+
+  assert.equal(app.activeTab, "repository");
+  assert.equal(app.focusId, initialFocus);
+  assert.equal(app.root, initialRoot);
+  assert.equal(app.contentRoot, initialContentRoot);
+});
+
+test("el arrastre externo de una carpeta actualiza solo campos de directorio habilitados", async () => {
+  const client = createSceneClient({ externalDrop: true });
+  const app = new ForegitApp(client, {
+    operations: {
+      resolveDroppedDirectory: async () => "/tmp/foregit-project",
+    },
+  });
+  app.repository.mode = "local";
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const directoryField = app.fieldViews.get("repository.directory");
+  const background = client.created.find(({ node }) => node === directoryField.background);
+  assert.equal(background?.definition.properties.externalDropEnabled, true);
+
+  await app.handleEvent({
+    kind: "scene",
+    event: { kind: "external_drop_enter", target: directoryField.background },
+  });
+  assert.equal(app.externalDropHoverId, "repository.directory");
+
+  await app.handleEvent({
+    kind: "scene",
+    event: {
+      kind: "external_drop",
+      target: directoryField.background,
+      files: [{ uri: "file:///tmp/foregit-project" }],
+    },
+  });
+
+  assert.equal(app.repository.directory, "/tmp/foregit-project");
+  assert.equal(app.status.tone, "success");
+  assert.match(app.status.message, /Selected local directory/);
+  assert.equal(app.externalDropHoverId, null);
+});
+
+test("el arrastre externo rechaza URI no locales antes de modificar un formulario", async () => {
+  const client = createSceneClient({ externalDrop: true });
+  const app = new ForegitApp(client);
+  app.repository.mode = "local";
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const directoryField = app.fieldViews.get("repository.directory");
+
+  await app.handleEvent({
+    kind: "scene",
+    event: {
+      kind: "external_drop",
+      target: directoryField.background,
+      files: [{ uri: "https://example.invalid/foregit-project" }],
+    },
+  });
+
+  assert.equal(app.repository.directory, "");
+  assert.equal(app.status.tone, "error");
+  assert.match(app.status.message, /Drop a local directory/);
+});
+
+test("sin external_drop los campos de directorio conservan el comportamiento convencional", async () => {
+  const client = createSceneClient();
+  const app = new ForegitApp(client);
+  app.repository.mode = "local";
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const directoryField = app.fieldViews.get("repository.directory");
+  const background = client.created.find(({ node }) => node === directoryField.background);
+
+  assert.equal(background?.definition.properties.externalDropEnabled, undefined);
+  assert.equal(app.externalDropTargets.length, 0);
 });
 
 test("adapta el marco a una ventana maximizada sin mostrar barras", () => {
@@ -541,6 +767,65 @@ test("el pulgar horizontal sigue cada muestra del mouse de inmediato", async () 
   assert.equal(app.scrollDrag, null);
 });
 
+test("un campo de texto muestra un caret solo mientras conserva el foco", async () => {
+  const client = createSceneClient();
+  const app = new ForegitApp(client);
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const nameField = app.fieldViews.get("repository.name");
+  assert.notEqual(nameField.caret, null);
+  assert.equal(nameField.caret.visible, false);
+  client.updated.length = 0;
+
+  await app.setFocus("repository.name");
+
+  assert.equal(nameField.caret.visible, true);
+  assert.ok(client.updated.some(({ node, changes }) => (
+    node === nameField.caret.node && changes.properties?.visible === true
+  )));
+
+  client.updated.length = 0;
+  await app.setFocus("repository.provider");
+
+  assert.equal(nameField.caret.visible, false);
+  assert.ok(client.updated.some(({ node, changes }) => (
+    node === nameField.caret.node && changes.properties?.visible === false
+  )));
+});
+
+test("el botón de carpeta abre el selector nativo y actualiza solo su campo", async () => {
+  const client = createSceneClient();
+  const calls = [];
+  const app = new ForegitApp(client, {
+    operations: {
+      chooseDirectory: async (options) => {
+        calls.push(options);
+        return { kind: "selected", directory: "/tmp/foregit-project" };
+      },
+    },
+  });
+  app.repository.mode = "local";
+  app.viewport = { width: 960, height: 640 };
+
+  await app.render();
+  const directoryField = app.fieldViews.get("repository.directory");
+  assert.notEqual(directoryField.directoryPicker, null);
+  const pickerHitBox = app.hitBoxes.find((hitBox) => (
+    hitBox.x === directoryField.directoryPicker.x &&
+    hitBox.y === directoryField.directoryPicker.y
+  ));
+  assert.ok(pickerHitBox !== undefined);
+
+  await pickerHitBox.activate();
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].title, "Choose local directory");
+  assert.equal(app.repository.directory, "/tmp/foregit-project");
+  assert.equal(app.status.tone, "success");
+  assert.match(app.status.message, /Selected local directory/);
+});
+
 test("editar un campo conserva la escena y modifica solo el nodo que cambia", async () => {
   const client = createSceneClient();
   const app = new ForegitApp(client);
@@ -563,15 +848,11 @@ test("editar un campo conserva la escena y modifica solo el nodo que cambia", as
   assert.equal(app.repository.name, "s");
   assert.equal(client.created.length, 0);
   assert.equal(client.removed.length, 0);
-  assert.deepEqual(client.updated, [
-    {
-      node: app.fieldViews.get("repository.name").value,
-      changes: {
-        text: "s",
-            textStyle: { size: 16, color: app.colors.text },
-      },
-    },
-  ]);
+  const nameField = app.fieldViews.get("repository.name");
+  assert.deepEqual(client.updated.map(({ node }) => node), [nameField.value, nameField.caret.node]);
+  assert.deepEqual(client.updated[0].changes, { text: "s" });
+  assert.equal(client.updated[1].changes.properties.visible, true);
+  const firstCaretX = client.updated[1].changes.properties.x;
 
   client.updated.length = 0;
   await app.handleKey({
@@ -582,12 +863,9 @@ test("editar un campo conserva la escena y modifica solo el nodo que cambia", as
     modifiers: { control: false, alt: false, superKey: false, shift: false },
   });
 
-  assert.deepEqual(client.updated, [
-    {
-      node: app.fieldViews.get("repository.name").value,
-      changes: { text: "st" },
-    },
-  ]);
+  assert.deepEqual(client.updated.map(({ node }) => node), [nameField.value, nameField.caret.node]);
+  assert.deepEqual(client.updated[0].changes, { text: "st" });
+  assert.ok(client.updated[1].changes.properties.x > firstCaretX);
 });
 
 test("un cambio de proveedor sin variar controles actualiza solo sus nodos visibles", async () => {
@@ -677,6 +955,7 @@ test("un token solo vuelve a escribir el estado de cuenta cuando este cambia", a
 
   await app.render();
   const token = app.fieldViews.get("accounts.bitbucket.token").value;
+  const tokenCaret = app.fieldViews.get("accounts.bitbucket.token").caret.node;
   const state = app.accountStateView.node;
   client.updated.length = 0;
 
@@ -688,7 +967,7 @@ test("un token solo vuelve a escribir el estado de cuenta cuando este cambia", a
     modifiers: { control: false, alt: false, superKey: false, shift: false },
   });
 
-  assert.deepEqual(client.updated.map(({ node }) => node), [token, state]);
+  assert.deepEqual(client.updated.map(({ node }) => node), [token, tokenCaret, state]);
   client.updated.length = 0;
 
   await app.handleKey({
@@ -699,7 +978,7 @@ test("un token solo vuelve a escribir el estado de cuenta cuando este cambia", a
     modifiers: { control: false, alt: false, superKey: false, shift: false },
   });
 
-  assert.deepEqual(client.updated.map(({ node }) => node), [token]);
+  assert.deepEqual(client.updated.map(({ node }) => node), [token, tokenCaret]);
 });
 
 test("el selector se abre como capa independiente sin retirar el lienzo", async () => {

@@ -12,8 +12,10 @@ async function main() {
       "images",
       "text",
       "input",
+      "external_drop",
       "presentation",
       "window_metadata",
+      "scene_batch",
     ]);
   } catch (error) {
     if (error instanceof MissingEnvironmentError) {
